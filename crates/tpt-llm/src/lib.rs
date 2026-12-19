@@ -6,7 +6,7 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--lr X] [--seed S]`:
+//! - `train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--lr X] [--seed S]`:
 //!   train with AdamW. `mlp` (default) is `BigramMlp`; `transformer` is `TinyLm`, one attention block on the autodiff tape.
 
 use std::error::Error;
@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--lr X] [--seed S]";
+  tpt-llm train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -188,6 +188,7 @@ fn train(args: &[String]) -> CliResult {
         args,
         &[
             "--steps", "--dim", "--hidden", "--lr", "--seed", "--arch", "--heads", "--ctx",
+            "--layers",
         ],
         &[],
     ) {
@@ -270,16 +271,20 @@ fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
             value(pairs, "--hidden", 32usize)?,
             value(pairs, "--heads", 2usize)?,
             value(pairs, "--ctx", 32usize)?,
+            value(pairs, "--layers", 1usize)?,
             value(pairs, "--lr", 0.01f32)?,
             value(pairs, "--seed", 1u32)?,
         ))
     })();
-    let (steps, dim, hidden, heads, ctx, lr, seed) = match parsed {
+    let (steps, dim, hidden, heads, ctx, layers, lr, seed) = match parsed {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
     if heads == 0 || dim % heads != 0 {
         return usage_error("--dim must be divisible by --heads");
+    }
+    if layers == 0 {
+        return usage_error("--layers must be at least 1");
     }
 
     let shard = MappedShard::open(path)?;
@@ -306,6 +311,7 @@ fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
         dim,
         heads,
         hidden,
+        layers,
     };
     let mut model = tpt_llm_grad::lm::TinyLm::new(config, seed);
     let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);

@@ -1,5 +1,5 @@
-//! A small causal language model on the tape: token embedding, one pre-norm
-//! transformer block, and an output projection. All parameters live in one flat
+//! A small causal language model on the tape: token embedding, a stack of pre-norm
+//! transformer blocks, and an output projection. All parameters live in one flat
 //! vector, so any [`Optimizer<[f32]>`] can update it.
 
 use alloc::vec;
@@ -16,30 +16,44 @@ pub struct LmConfig {
     pub vocab: usize,
     /// Model width `D`. Must be divisible by `heads`.
     pub dim: usize,
-    /// Attention heads.
+    /// Attention heads per block.
     pub heads: usize,
     /// MLP hidden width `H`.
     pub hidden: usize,
+    /// Number of transformer blocks. Must be at least 1.
+    pub layers: usize,
 }
 
-/// Parameter shapes in flat-vector order.
-fn shapes(c: &LmConfig) -> Vec<(usize, usize)> {
+/// Role of a parameter tensor, which decides how it is initialised.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Weight,
+    Gain,
+    Bias,
+}
+
+/// Parameter tensors in flat-vector order: `(rows, cols, kind)`.
+/// Layout: embedding, then `layers` blocks of ten tensors, then the output head.
+fn tensors(c: &LmConfig) -> Vec<(usize, usize, Kind)> {
+    use Kind::{Bias, Gain, Weight};
     let (v, d, h) = (c.vocab, c.dim, c.hidden);
-    vec![
-        (v, d), // embedding
-        (1, d), // ln1 gain
-        (d, d), // wq
-        (d, d), // wk
-        (d, d), // wv
-        (d, d), // wo
-        (1, d), // ln2 gain
-        (d, h), // w1
-        (1, h), // b1
-        (h, d), // w2
-        (1, d), // b2
-        (d, v), // output head
-        (1, v), // output bias
-    ]
+    let mut out = vec![(v, d, Weight)];
+    for _ in 0..c.layers {
+        out.extend([
+            (1, d, Gain),   // ln1
+            (d, d, Weight), // wq
+            (d, d, Weight), // wk
+            (d, d, Weight), // wv
+            (d, d, Weight), // wo
+            (1, d, Gain),   // ln2
+            (d, h, Weight), // w1
+            (1, h, Bias),   // b1
+            (h, d, Weight), // w2
+            (1, d, Bias),   // b2
+        ]);
+    }
+    out.extend([(d, v, Weight), (1, v, Bias)]);
+    out
 }
 
 /// A tiny causal language model with its parameters in one flat vector.
@@ -53,29 +67,26 @@ impl TinyLm {
     /// Creates a model with deterministic initialisation from `seed`: weights are
     /// uniform in ±1/√D, norm gains are 1, biases are 0.
     pub fn new(config: LmConfig, seed: u32) -> Self {
+        assert!(config.layers >= 1, "need at least one layer");
         assert!(
             config.heads > 0 && config.dim % config.heads == 0,
             "dim must divide into heads"
         );
-        let shapes = shapes(&config);
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         let scale = 1.0 / libm::sqrtf(config.dim as f32);
         let mut params = Vec::new();
-        for (idx, &(r, c)) in shapes.iter().enumerate() {
-            // Indices of the norm gains (1 × D) and biases (1 × H or 1 × D or 1 × V).
-            let is_gain = idx == 1 || idx == 6;
-            let is_bias = r == 1 && !is_gain;
+        for (r, c, kind) in tensors(&config) {
             for _ in 0..r * c {
-                if is_gain {
-                    params.push(1.0);
-                } else if is_bias {
-                    params.push(0.0);
-                } else {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    let u = state as f32 / u32::MAX as f32;
-                    params.push((2.0 * u - 1.0) * scale);
+                match kind {
+                    Kind::Gain => params.push(1.0),
+                    Kind::Bias => params.push(0.0),
+                    Kind::Weight => {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        let u = state as f32 / u32::MAX as f32;
+                        params.push((2.0 * u - 1.0) * scale);
+                    }
                 }
             }
         }
@@ -107,28 +118,31 @@ impl TinyLm {
     fn forward(&self, tape: &mut Tape, ids: &[usize]) -> (Var, Vec<Var>) {
         let mut leaves = Vec::new();
         let mut offset = 0;
-        for (r, c) in shapes(&self.config) {
+        for (r, c, _) in tensors(&self.config) {
             let n = r * c;
             leaves.push(tape.leaf(r, c, self.params[offset..offset + n].to_vec()));
             offset += n;
         }
-        let emb = leaves[0];
-        let block = BlockVars {
-            ln1: leaves[1],
-            wq: leaves[2],
-            wk: leaves[3],
-            wv: leaves[4],
-            wo: leaves[5],
-            ln2: leaves[6],
-            w1: leaves[7],
-            b1: leaves[8],
-            w2: leaves[9],
-            b2: leaves[10],
-        };
-        let x = tape.gather(emb, ids);
-        let x = transformer_block(tape, x, &block, self.config.heads);
-        let logits = tape.matmul(x, leaves[11]);
-        let logits = tape.add_bias(logits, leaves[12]);
+        let mut x = tape.gather(leaves[0], ids);
+        for layer in 0..self.config.layers {
+            let base = 1 + 10 * layer;
+            let block = BlockVars {
+                ln1: leaves[base],
+                wq: leaves[base + 1],
+                wk: leaves[base + 2],
+                wv: leaves[base + 3],
+                wo: leaves[base + 4],
+                ln2: leaves[base + 5],
+                w1: leaves[base + 6],
+                b1: leaves[base + 7],
+                w2: leaves[base + 8],
+                b2: leaves[base + 9],
+            };
+            x = transformer_block(tape, x, &block, self.config.heads);
+        }
+        let head = leaves.len() - 2;
+        let logits = tape.matmul(x, leaves[head]);
+        let logits = tape.add_bias(logits, leaves[head + 1]);
         (logits, leaves)
     }
 
@@ -186,6 +200,7 @@ mod tests {
             dim: 8,
             heads: 2,
             hidden: 16,
+            layers: 2,
         }
     }
 
@@ -248,5 +263,55 @@ mod tests {
             })
             .0;
         assert_eq!(argmax, 2);
+    }
+
+    #[test]
+    fn one_layer_has_the_expected_parameter_count() {
+        let c = LmConfig {
+            vocab: 3,
+            dim: 4,
+            heads: 2,
+            hidden: 6,
+            layers: 1,
+        };
+        // Embedding 3×4; one block: two gains (4 each), four 4×4 projections,
+        // w1 4×6, b1 6, w2 6×4, b2 4; head 4×3 and its bias 3.
+        let block = 4 + 4 * 16 + 4 + 4 * 6 + 6 + 6 * 4 + 4;
+        let expected = 3 * 4 + block + 4 * 3 + 3;
+        assert_eq!(block, 130);
+        assert_eq!(TinyLm::new(c, 1).num_params(), expected);
+    }
+
+    #[test]
+    fn stacked_model_gradient_matches_finite_differences() {
+        let config = LmConfig {
+            vocab: 4,
+            dim: 4,
+            heads: 2,
+            hidden: 6,
+            layers: 2,
+        };
+        let model = TinyLm::new(config, 9);
+        let ids = [0usize, 3, 1, 2];
+        let targets = [3usize, 1, 2, 0];
+        let n = model.num_params();
+        let mut grad = vec![0.0f32; n];
+        model.loss_and_grad(&ids, &targets, &mut grad);
+        let eps = 1e-2f32;
+        for k in (0..n).step_by(n / 60 + 1) {
+            let mut plus = model.clone();
+            plus.params_mut()[k] += eps;
+            let mut minus = model.clone();
+            minus.params_mut()[k] -= eps;
+            let mut scratch = vec![0.0f32; n];
+            let lp = plus.loss_and_grad(&ids, &targets, &mut scratch);
+            let lm = minus.loss_and_grad(&ids, &targets, &mut scratch);
+            let numeric = (lp - lm) / (2.0 * eps);
+            assert!(
+                (grad[k] - numeric).abs() < 2e-3,
+                "param {k}: analytic {} vs numeric {numeric}",
+                grad[k]
+            );
+        }
     }
 }

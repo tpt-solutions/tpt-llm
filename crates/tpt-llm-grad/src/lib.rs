@@ -76,6 +76,14 @@ enum Op {
     ConcatCols {
         parts: Vec<usize>,
     },
+    /// Diagonal selective state-space scan (the core of Mamba). See [`Tape::selective_scan`].
+    SelectiveScan {
+        u: usize,
+        delta: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -366,6 +374,56 @@ impl Tape {
         )
     }
 
+    /// Diagonal selective state-space scan, the recurrence at the heart of Mamba.
+    ///
+    /// For each time step `t`, channel `d` and state `n`:
+    /// `h[t,d,n] = exp(delta[t,d]·A[d,n]) · h[t-1,d,n] + delta[t,d]·B[t,n]·u[t,d]`, with
+    /// `h[-1] = 0`, and the output `y[t,d] = Σ_n C[t,n]·h[t,d,n]`.
+    ///
+    /// Shapes: `u` and `delta` are `T×D`, `a` (`A`) is `D×N`, `b` and `c` are `T×N`.
+    /// The result is `T×D`. `A` should be negative for a stable recurrence.
+    pub fn selective_scan(&mut self, u: Var, delta: Var, a: Var, b: Var, c: Var) -> Var {
+        let (t_len, d) = self.shape(u);
+        let n = self.shape(a).1;
+        assert_eq!(self.shape(delta), (t_len, d), "delta must be T x D");
+        assert_eq!(self.shape(a), (d, n), "A must be D x N");
+        assert_eq!(self.shape(b), (t_len, n), "B must be T x N");
+        assert_eq!(self.shape(c), (t_len, n), "C must be T x N");
+        let (uv, dv, av, bv, cv) = (
+            &self.nodes[u.0].value,
+            &self.nodes[delta.0].value,
+            &self.nodes[a.0].value,
+            &self.nodes[b.0].value,
+            &self.nodes[c.0].value,
+        );
+        let mut h = vec![0.0f32; d * n];
+        let mut out = vec![0.0f32; t_len * d];
+        for t in 0..t_len {
+            for dd in 0..d {
+                let dl = dv[t * d + dd];
+                let ut = uv[t * d + dd];
+                for nn in 0..n {
+                    let decay = libm::expf(dl * av[dd * n + nn]);
+                    let hi = dd * n + nn;
+                    h[hi] = decay * h[hi] + dl * bv[t * n + nn] * ut;
+                    out[t * d + dd] += cv[t * n + nn] * h[hi];
+                }
+            }
+        }
+        self.push(
+            t_len,
+            d,
+            out,
+            Op::SelectiveScan {
+                u: u.0,
+                delta: delta.0,
+                a: a.0,
+                b: b.0,
+                c: c.0,
+            },
+        )
+    }
+
     /// Multi-head causal attention: `q`, `k`, `v` are `T×D` and split into `heads`
     /// equal column blocks. Each head runs [`Tape::causal_attention`]; the results are
     /// concatenated back to `T×D`.
@@ -580,6 +638,75 @@ impl Tape {
                         accumulate(&mut grads, p, &dp);
                         offset += w;
                     }
+                }
+                Op::SelectiveScan { u, delta, a, b, c } => {
+                    let (t_len, d) = (node.rows, node.cols);
+                    let n = self.nodes[*a].cols;
+                    let uv = &self.nodes[*u].value;
+                    let dv = &self.nodes[*delta].value;
+                    let av = &self.nodes[*a].value;
+                    let bv = &self.nodes[*b].value;
+                    let cv = &self.nodes[*c].value;
+
+                    // Recompute every hidden state h[t] (T×D×N) for the backward sweep.
+                    let mut hs = vec![0.0f32; t_len * d * n];
+                    let mut h = vec![0.0f32; d * n];
+                    for t in 0..t_len {
+                        for dd in 0..d {
+                            let dl = dv[t * d + dd];
+                            for nn in 0..n {
+                                let decay = libm::expf(dl * av[dd * n + nn]);
+                                let hi = dd * n + nn;
+                                h[hi] = decay * h[hi] + dl * bv[t * n + nn] * uv[t * d + dd];
+                                hs[(t * d + dd) * n + nn] = h[hi];
+                            }
+                        }
+                    }
+
+                    // Backpropagation through time. `carry` holds a[t+1] · ∂L/∂h[t+1],
+                    // the part of ∂L/∂h[t] that comes from the future.
+                    let mut du = vec![0.0f32; t_len * d];
+                    let mut ddelta = vec![0.0f32; t_len * d];
+                    let mut da = vec![0.0f32; d * n];
+                    let mut db = vec![0.0f32; t_len * n];
+                    let mut dc = vec![0.0f32; t_len * n];
+                    let mut carry = vec![0.0f32; d * n];
+                    for t in (0..t_len).rev() {
+                        for dd in 0..d {
+                            let dl = dv[t * d + dd];
+                            let ut = uv[t * d + dd];
+                            let gy = out_grad[t * d + dd];
+                            for nn in 0..n {
+                                let hi = dd * n + nn;
+                                let h_t = hs[(t * d + dd) * n + nn];
+                                let h_prev = if t > 0 {
+                                    hs[((t - 1) * d + dd) * n + nn]
+                                } else {
+                                    0.0
+                                };
+                                // ∂L/∂h[t]: this step's output plus the future.
+                                let gh = cv[t * n + nn] * gy + carry[hi];
+                                let decay = libm::expf(dl * av[hi]);
+
+                                dc[t * n + nn] += gy * h_t;
+                                // h[t] = decay · h[t-1] + dl · B · u.
+                                ddelta[t * d + dd] += gh * bv[t * n + nn] * ut;
+                                db[t * n + nn] += gh * dl * ut;
+                                du[t * d + dd] += gh * dl * bv[t * n + nn];
+                                // decay = exp(dl · A).
+                                let g_decay = gh * h_prev;
+                                da[hi] += g_decay * decay * dl;
+                                ddelta[t * d + dd] += g_decay * decay * av[hi];
+
+                                carry[hi] = gh * decay;
+                            }
+                        }
+                    }
+                    accumulate(&mut grads, *u, &du);
+                    accumulate(&mut grads, *delta, &ddelta);
+                    accumulate(&mut grads, *a, &da);
+                    accumulate(&mut grads, *b, &db);
+                    accumulate(&mut grads, *c, &dc);
                 }
                 Op::CausalAttention { q, k, v } => {
                     let (t, d) = (node.rows, node.cols);
@@ -1054,6 +1181,92 @@ mod tests {
             let p = t.mul(g, w);
             t.sum(p)
         });
+    }
+
+    #[test]
+    fn selective_scan_gradient() {
+        let (t_len, d, n) = (5, 3, 2);
+        let inputs = [
+            (t_len, d, values(t_len * d, 60)),
+            // Step sizes are positive: 0.1..0.9.
+            (
+                t_len,
+                d,
+                values(t_len * d, 61)
+                    .iter()
+                    .map(|x| 0.5 + 0.4 * x)
+                    .collect(),
+            ),
+            // A is negative, so the recurrence decays.
+            (
+                d,
+                n,
+                values(d * n, 62).iter().map(|x| -(1.0 + 0.5 * x)).collect(),
+            ),
+            (t_len, n, values(t_len * n, 63)),
+            (t_len, n, values(t_len * n, 64)),
+        ];
+        check(&inputs, &|t, v| {
+            let y = t.selective_scan(v[0], v[1], v[2], v[3], v[4]);
+            let w = t.leaf(t_len, d, values(t_len * d, 65));
+            let p = t.mul(y, w);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn selective_scan_single_step_is_closed_form() {
+        // h = dl · B · u and y = C · h when there is no earlier state.
+        let mut t = Tape::new();
+        let u = t.leaf(1, 1, vec![2.0]);
+        let dl = t.leaf(1, 1, vec![0.5]);
+        let a = t.leaf(1, 2, vec![-1.0, -3.0]);
+        let b = t.leaf(1, 2, vec![1.0, 4.0]);
+        let c = t.leaf(1, 2, vec![3.0, 0.5]);
+        let y = t.selective_scan(u, dl, a, b, c);
+        // h = [0.5·1·2, 0.5·4·2] = [1, 4]; y = 3·1 + 0.5·4 = 5.
+        assert!((t.value(y)[0] - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn selective_scan_zero_step_size_gives_zero() {
+        let (t_len, d, n) = (4, 2, 3);
+        let mut t = Tape::new();
+        let u = t.leaf(t_len, d, values(t_len * d, 66));
+        let dl = t.leaf(t_len, d, vec![0.0; t_len * d]);
+        let a = t.leaf(d, n, values(d * n, 67));
+        let b = t.leaf(t_len, n, values(t_len * n, 68));
+        let c = t.leaf(t_len, n, values(t_len * n, 69));
+        let y = t.selective_scan(u, dl, a, b, c);
+        assert!(t.value(y).iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn selective_scan_is_causal() {
+        let (t_len, d, n) = (5, 2, 2);
+        let run = |u_data: Vec<f32>| -> Vec<f32> {
+            let mut t = Tape::new();
+            let u = t.leaf(t_len, d, u_data);
+            let dl = t.leaf(
+                t_len,
+                d,
+                values(t_len * d, 70)
+                    .iter()
+                    .map(|x| 0.5 + 0.2 * x)
+                    .collect(),
+            );
+            let a = t.leaf(d, n, vec![-0.5; d * n]);
+            let b = t.leaf(t_len, n, values(t_len * n, 71));
+            let c = t.leaf(t_len, n, values(t_len * n, 72));
+            let y = t.selective_scan(u, dl, a, b, c);
+            t.value(y).to_vec()
+        };
+        let base = values(t_len * d, 73);
+        let mut changed = base.clone();
+        changed[(t_len - 1) * d] += 3.0; // only the last step changes
+        let a = run(base);
+        let b = run(changed);
+        assert_eq!(&a[..(t_len - 1) * d], &b[..(t_len - 1) * d]);
     }
 
     #[test]
