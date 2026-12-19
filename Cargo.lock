@@ -320,7 +320,9 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "tpt-llm-core",
+ "tpt-llm-model",
  "tpt-llm-opt",
+ "tpt-llm-rt",
 ]
 
 [[package]]

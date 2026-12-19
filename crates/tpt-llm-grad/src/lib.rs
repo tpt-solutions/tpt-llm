@@ -84,6 +84,24 @@ enum Op {
         b: usize,
         c: usize,
     },
+    /// RWKV WKV mixing. See [`Tape::wkv`].
+    Wkv {
+        k: usize,
+        v: usize,
+        w: usize,
+        u: usize,
+    },
+    /// SiLU (`x·σ(x)`), elementwise.
+    Silu(usize),
+    /// Softplus (`ln(1 + eˣ)`), elementwise.
+    Softplus(usize),
+    /// Exponential, elementwise.
+    Exp(usize),
+    /// `x [r×c] · w [1×c]`, the row vector broadcast over rows.
+    MulRow {
+        x: usize,
+        w: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +442,91 @@ impl Tape {
         )
     }
 
+    /// SiLU, `x·σ(x)`, elementwise.
+    pub fn silu(&mut self, a: Var) -> Var {
+        let (r, c) = self.shape(a);
+        let out = self.nodes[a.0].value.iter().map(|&x| silu(x)).collect();
+        self.push(r, c, out, Op::Silu(a.0))
+    }
+
+    /// Softplus, `ln(1 + eˣ)`, elementwise.
+    pub fn softplus(&mut self, a: Var) -> Var {
+        let (r, c) = self.shape(a);
+        let out = self.nodes[a.0].value.iter().map(|&x| softplus(x)).collect();
+        self.push(r, c, out, Op::Softplus(a.0))
+    }
+
+    /// Elementwise exponential.
+    pub fn exp(&mut self, a: Var) -> Var {
+        let (r, c) = self.shape(a);
+        let out = self.nodes[a.0]
+            .value
+            .iter()
+            .map(|&x| libm::expf(x))
+            .collect();
+        self.push(r, c, out, Op::Exp(a.0))
+    }
+
+    /// Multiplies every row of `x [r×c]` elementwise by the `1×c` row `w`.
+    pub fn mul_row(&mut self, x: Var, w: Var) -> Var {
+        let (r, c) = self.shape(x);
+        assert_eq!(self.shape(w), (1, c), "row must be 1 x cols");
+        let xv = &self.nodes[x.0].value;
+        let wv = &self.nodes[w.0].value;
+        let mut out = vec![0.0f32; r * c];
+        for i in 0..r {
+            for j in 0..c {
+                out[i * c + j] = xv[i * c + j] * wv[j];
+            }
+        }
+        self.push(r, c, out, Op::MulRow { x: x.0, w: w.0 })
+    }
+
+    /// RWKV's WKV mixing, the time-mixing core of RWKV-4.
+    ///
+    /// Output position `t` is a softmax-weighted average of `v[j]` over `j ≤ t`, with
+    /// logits `k[j] − (t−1−j)·w` for `j < t` and `u + k[t]` for `j = t`. Each channel
+    /// is independent. `w` is the per-channel decay (positive, so older positions fade)
+    /// and `u` the bonus for the current token.
+    ///
+    /// This is the same quantity as the RWKV recurrence, written as a stable softmax
+    /// (max-subtracted) instead of the running numerator and denominator, so it does
+    /// not overflow for large keys. Cost is O(T²·D).
+    ///
+    /// Shapes: `k`, `v` are `T×D`; `w`, `u` are `1×D`. The result is `T×D`.
+    pub fn wkv(&mut self, k: Var, v: Var, w: Var, u: Var) -> Var {
+        let (t_len, d) = self.shape(k);
+        assert_eq!(self.shape(v), (t_len, d), "v must match k");
+        assert_eq!(self.shape(w), (1, d), "w must be 1 x D");
+        assert_eq!(self.shape(u), (1, d), "u must be 1 x D");
+        let (kv, vv, wv, uv) = (
+            &self.nodes[k.0].value,
+            &self.nodes[v.0].value,
+            &self.nodes[w.0].value,
+            &self.nodes[u.0].value,
+        );
+        let mut out = vec![0.0f32; t_len * d];
+        for t in 0..t_len {
+            for dd in 0..d {
+                let pi = wkv_weights(kv, wv, uv, d, t, dd);
+                for (j, p) in pi.iter().enumerate() {
+                    out[t * d + dd] += p * vv[j * d + dd];
+                }
+            }
+        }
+        self.push(
+            t_len,
+            d,
+            out,
+            Op::Wkv {
+                k: k.0,
+                v: v.0,
+                w: w.0,
+                u: u.0,
+            },
+        )
+    }
+
     /// Multi-head causal attention: `q`, `k`, `v` are `T×D` and split into `heads`
     /// equal column blocks. Each head runs [`Tape::causal_attention`]; the results are
     /// concatenated back to `T×D`.
@@ -708,6 +811,75 @@ impl Tape {
                     accumulate(&mut grads, *b, &db);
                     accumulate(&mut grads, *c, &dc);
                 }
+                Op::Silu(a) => {
+                    let da = zip(&out_grad, &self.nodes[*a].value, |g, x| {
+                        let s = 1.0 / (1.0 + libm::expf(-x));
+                        g * (s + x * s * (1.0 - s))
+                    });
+                    accumulate(&mut grads, *a, &da);
+                }
+                Op::Softplus(a) => {
+                    let da = zip(&out_grad, &self.nodes[*a].value, |g, x| {
+                        g / (1.0 + libm::expf(-x))
+                    });
+                    accumulate(&mut grads, *a, &da);
+                }
+                Op::Exp(a) => {
+                    let da = zip(&out_grad, &node.value, |g, y| g * y);
+                    accumulate(&mut grads, *a, &da);
+                }
+                Op::MulRow { x, w } => {
+                    let (r, c) = (node.rows, node.cols);
+                    let xv = &self.nodes[*x].value;
+                    let wv = &self.nodes[*w].value;
+                    let mut dx = vec![0.0f32; r * c];
+                    let mut dw = vec![0.0f32; c];
+                    for i in 0..r {
+                        for j in 0..c {
+                            let g = out_grad[i * c + j];
+                            dx[i * c + j] = g * wv[j];
+                            dw[j] += g * xv[i * c + j];
+                        }
+                    }
+                    accumulate(&mut grads, *x, &dx);
+                    accumulate(&mut grads, *w, &dw);
+                }
+                Op::Wkv { k, v, w, u } => {
+                    let (t_len, d) = (node.rows, node.cols);
+                    let kv = &self.nodes[*k].value;
+                    let vv = &self.nodes[*v].value;
+                    let wv = &self.nodes[*w].value;
+                    let uv = &self.nodes[*u].value;
+                    let y = &node.value;
+                    let mut dk = vec![0.0f32; t_len * d];
+                    let mut dv = vec![0.0f32; t_len * d];
+                    let mut dw = vec![0.0f32; d];
+                    let mut du = vec![0.0f32; d];
+                    for t in 0..t_len {
+                        for dd in 0..d {
+                            let pi = wkv_weights(kv, wv, uv, d, t, dd);
+                            let dy = out_grad[t * d + dd];
+                            let yt = y[t * d + dd];
+                            for (j, &p) in pi.iter().enumerate() {
+                                let vj = vv[j * d + dd];
+                                // Softmax backward over the logits of row t.
+                                let dl = p * dy * (vj - yt);
+                                dv[j * d + dd] += p * dy;
+                                // Logit l[t,j] depends on k[j] in both branches.
+                                dk[j * d + dd] += dl;
+                                if j == t {
+                                    du[dd] += dl;
+                                } else {
+                                    dw[dd] -= dl * (t - 1 - j) as f32;
+                                }
+                            }
+                        }
+                    }
+                    accumulate(&mut grads, *k, &dk);
+                    accumulate(&mut grads, *v, &dv);
+                    accumulate(&mut grads, *w, &dw);
+                    accumulate(&mut grads, *u, &du);
+                }
                 Op::CausalAttention { q, k, v } => {
                     let (t, d) = (node.rows, node.cols);
                     let qv = &self.nodes[*q].value;
@@ -774,6 +946,44 @@ pub fn gelu_grad(x: f32) -> f32 {
     let u = C * (x + 0.044_715 * x * x * x);
     let t = libm::tanhf(u);
     0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * C * (1.0 + 3.0 * 0.044_715 * x * x)
+}
+
+/// SiLU, `x·σ(x)`, as in `tpt_llm_model`.
+fn silu(x: f32) -> f32 {
+    x / (1.0 + libm::expf(-x))
+}
+
+/// Softplus, `ln(1 + eˣ)`, without overflow for large `x`.
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        libm::log1pf(libm::expf(x))
+    }
+}
+
+/// Normalised WKV weights `π[t, j]` for `j = 0..=t` in channel `dd`, computed with a
+/// max-subtracted softmax.
+fn wkv_weights(k: &[f32], w: &[f32], u: &[f32], dim: usize, t: usize, dd: usize) -> Vec<f32> {
+    let mut logits = Vec::with_capacity(t + 1);
+    for j in 0..=t {
+        let l = if j == t {
+            u[dd] + k[t * dim + dd]
+        } else {
+            k[j * dim + dd] - (t - 1 - j) as f32 * w[dd]
+        };
+        logits.push(l);
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for l in logits.iter_mut() {
+        *l = libm::expf(*l - max);
+        sum += *l;
+    }
+    for l in logits.iter_mut() {
+        *l /= sum;
+    }
+    logits
 }
 
 /// `(mean(x²) + eps)^(-1/2)` for one row.
@@ -868,6 +1078,145 @@ pub fn transformer_block(tape: &mut Tape, x: Var, p: &BlockVars, heads: usize) -
     let m = tape.matmul(m, p.w2);
     let m = tape.add_bias(m, p.b2);
     tape.add(x2, m)
+}
+
+/// Depthwise causal convolution width in the Mamba block (matches `tpt_llm_model::CONV_K`).
+pub const CONV_K: usize = 4;
+
+/// Learned parameters of one Mamba block, as tape handles. `D` is the width, `S` the
+/// state size. Matrices use `x · W` orientation, as in [`Tape::matmul`].
+#[derive(Clone, Debug)]
+pub struct MambaVars {
+    /// RMSNorm gain, `1×D`.
+    pub norm: Var,
+    /// Input branch projection, `D×D` and bias `1×D`.
+    pub x_w: Var,
+    /// Input branch bias, `1×D`.
+    pub x_b: Var,
+    /// Gate branch projection, `D×D`.
+    pub z_w: Var,
+    /// Gate branch bias, `1×D`.
+    pub z_b: Var,
+    /// Depthwise conv taps, one `1×D` row per tap, oldest tap first.
+    pub conv_w: [Var; CONV_K],
+    /// Depthwise conv bias, `1×D`.
+    pub conv_b: Var,
+    /// Step-size projection, `D×D`.
+    pub delta_w: Var,
+    /// Step-size bias, `1×D`.
+    pub delta_b: Var,
+    /// B projection, `D×S`.
+    pub b_w: Var,
+    /// B bias, `1×S`.
+    pub b_b: Var,
+    /// C projection, `D×S`.
+    pub c_w: Var,
+    /// C bias, `1×S`.
+    pub c_b: Var,
+    /// `log(-A)`, `D×S`. The recurrence uses `A = -exp(a_log)`.
+    pub a_log: Var,
+    /// Skip weight per channel, `1×D`.
+    pub d_skip: Var,
+    /// Output projection, `D×D`.
+    pub out_w: Var,
+    /// Output bias, `1×D`.
+    pub out_b: Var,
+}
+
+impl MambaVars {
+    /// Number of tensors in the block, in the order [`MambaVars::from_slice`] reads them.
+    pub const COUNT: usize = 16 + CONV_K;
+
+    /// Builds the handles from a slice of [`Var`]s in declaration order:
+    /// norm, x_w, x_b, z_w, z_b, the `CONV_K` conv taps, then conv_b, delta_w, delta_b,
+    /// b_w, b_b, c_w, c_b, a_log, d_skip, out_w, out_b.
+    pub fn from_slice(v: &[Var]) -> Self {
+        assert_eq!(
+            v.len(),
+            Self::COUNT,
+            "MambaVars needs {} tensors",
+            Self::COUNT
+        );
+        let mut conv_w = [v[5]; CONV_K];
+        conv_w.copy_from_slice(&v[5..5 + CONV_K]);
+        let r = 5 + CONV_K;
+        MambaVars {
+            norm: v[0],
+            x_w: v[1],
+            x_b: v[2],
+            z_w: v[3],
+            z_b: v[4],
+            conv_w,
+            conv_b: v[r],
+            delta_w: v[r + 1],
+            delta_b: v[r + 2],
+            b_w: v[r + 3],
+            b_b: v[r + 4],
+            c_w: v[r + 5],
+            c_b: v[r + 6],
+            a_log: v[r + 7],
+            d_skip: v[r + 8],
+            out_w: v[r + 9],
+            out_b: v[r + 10],
+        }
+    }
+}
+
+/// One Mamba block over a `T×D` sequence, with state size `S` taken from `a_log`:
+/// `x + out(SSM(conv(x_proj(u))) · silu(z_proj(u)) + D·x)`, where `u = RMSNorm(x)`.
+/// Mirrors `tpt_llm_model::MambaBlock::forward`.
+pub fn mamba_block(tape: &mut Tape, x: Var, p: &MambaVars) -> Var {
+    let (t_len, d) = tape.shape(x);
+    let u = tape.rms_norm(x, p.norm, NORM_EPS);
+
+    let xp = tape.matmul(u, p.x_w);
+    let xp = tape.add_bias(xp, p.x_b);
+    let z = tape.matmul(u, p.z_w);
+    let z = tape.add_bias(z, p.z_b);
+
+    // Causal depthwise conv: tap k looks back `CONV_K - 1 - k` steps; positions before
+    // the start contribute zero.
+    let mut acc: Option<Var> = None;
+    for (k, &w) in p.conv_w.iter().enumerate() {
+        let lag = CONV_K - 1 - k;
+        let ids: Vec<usize> = (0..t_len).map(|t| t.saturating_sub(lag)).collect();
+        let shifted = tape.gather(xp, &ids);
+        let valid: Vec<f32> = (0..t_len)
+            .flat_map(|t| core::iter::repeat(if t >= lag { 1.0 } else { 0.0 }).take(d))
+            .collect();
+        let mask = tape.leaf(t_len, d, valid);
+        let shifted = tape.mul(shifted, mask);
+        let term = tape.mul_row(shifted, w);
+        acc = Some(match acc {
+            None => term,
+            Some(a) => tape.add(a, term),
+        });
+    }
+    let conv = tape.add_bias(acc.expect("CONV_K > 0"), p.conv_b);
+    let xc = tape.silu(conv);
+
+    // Input-dependent selection parameters.
+    let delta = tape.matmul(xc, p.delta_w);
+    let delta = tape.add_bias(delta, p.delta_b);
+    let delta = tape.softplus(delta);
+    let b = tape.matmul(xc, p.b_w);
+    let b = tape.add_bias(b, p.b_b);
+    let c = tape.matmul(xc, p.c_w);
+    let c = tape.add_bias(c, p.c_b);
+
+    // A = -exp(a_log) < 0.
+    let a = tape.exp(p.a_log);
+    let a = tape.scale(a, -1.0);
+
+    let y = tape.selective_scan(xc, delta, a, b, c);
+    let skip = tape.mul_row(xc, p.d_skip);
+    let y = tape.add(y, skip);
+
+    let gate = tape.silu(z);
+    let gated = tape.mul(y, gate);
+    let out = tape.matmul(gated, p.out_w);
+    let out = tape.add_bias(out, p.out_b);
+    tape.add(x, out)
 }
 
 #[cfg(test)]
@@ -1270,6 +1619,92 @@ mod tests {
     }
 
     #[test]
+    fn wkv_matches_the_naive_recurrence() {
+        // Naive form: num/den with explicit exponentials, in f64.
+        let (t_len, d) = (5, 3);
+        let k = values(t_len * d, 74);
+        let v = values(t_len * d, 75);
+        let w: Vec<f32> = values(d, 76).iter().map(|x| 0.3 + 0.2 * x).collect();
+        let u = values(d, 77);
+        let mut tape = Tape::new();
+        let kl = tape.leaf(t_len, d, k.clone());
+        let vl = tape.leaf(t_len, d, v.clone());
+        let wl = tape.leaf(1, d, w.clone());
+        let ul = tape.leaf(1, d, u.clone());
+        let y = tape.wkv(kl, vl, wl, ul);
+        for t in 0..t_len {
+            for dd in 0..d {
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for j in 0..t {
+                    let e = (k[j * d + dd] as f64) - ((t - 1 - j) as f64) * (w[dd] as f64);
+                    num += libm::exp(e) * v[j * d + dd] as f64;
+                    den += libm::exp(e);
+                }
+                let bonus = libm::exp((u[dd] + k[t * d + dd]) as f64);
+                num += bonus * v[t * d + dd] as f64;
+                den += bonus;
+                let expected = num / den;
+                let got = tape.value(y)[t * d + dd] as f64;
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "t={t} d={dd}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wkv_gradient() {
+        let (t_len, d) = (4, 3);
+        let inputs = [
+            (t_len, d, values(t_len * d, 78)),
+            (t_len, d, values(t_len * d, 79)),
+            (1, d, values(d, 80).iter().map(|x| 0.3 + 0.2 * x).collect()),
+            (1, d, values(d, 81)),
+        ];
+        check(&inputs, &|t, v| {
+            let y = t.wkv(v[0], v[1], v[2], v[3]);
+            let g = t.leaf(t_len, d, values(t_len * d, 82));
+            let p = t.mul(y, g);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn wkv_is_stable_for_large_keys() {
+        let (t_len, d) = (6, 2);
+        let k: Vec<f32> = (0..t_len * d).map(|i| 300.0 - 40.0 * i as f32).collect();
+        let mut tape = Tape::new();
+        let kl = tape.leaf(t_len, d, k);
+        let vl = tape.leaf(t_len, d, values(t_len * d, 83));
+        let wl = tape.leaf(1, d, vec![0.5; d]);
+        let ul = tape.leaf(1, d, vec![0.0; d]);
+        let y = tape.wkv(kl, vl, wl, ul);
+        assert!(tape.value(y).iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn wkv_is_causal() {
+        let (t_len, d) = (5, 2);
+        let run = |v_data: Vec<f32>| -> Vec<f32> {
+            let mut tape = Tape::new();
+            let k = tape.leaf(t_len, d, values(t_len * d, 84));
+            let v = tape.leaf(t_len, d, v_data);
+            let w = tape.leaf(1, d, vec![0.4; d]);
+            let u = tape.leaf(1, d, vec![0.1; d]);
+            let y = tape.wkv(k, v, w, u);
+            tape.value(y).to_vec()
+        };
+        let base = values(t_len * d, 85);
+        let mut changed = base.clone();
+        changed[(t_len - 1) * d] += 4.0;
+        let a = run(base);
+        let b = run(changed);
+        assert_eq!(&a[..(t_len - 1) * d], &b[..(t_len - 1) * d]);
+    }
+
+    #[test]
     fn gather_returns_selected_rows() {
         let mut t = Tape::new();
         let table = t.leaf(3, 2, vec![0.0, 1.0, 10.0, 11.0, 20.0, 21.0]);
@@ -1368,5 +1803,118 @@ mod tests {
             let prod = t.mul(out, w);
             t.sum(prod)
         });
+    }
+
+    /// Values for a Mamba block's inputs, scaled to keep the recurrence tame.
+    fn mamba_inputs(t_len: usize, d: usize, n: usize) -> Vec<(usize, usize, Vec<f32>)> {
+        let small = |len, seed| -> Vec<f32> { values(len, seed).iter().map(|x| 0.5 * x).collect() };
+        let gain = |seed| -> Vec<f32> { values(d, seed).iter().map(|x| 1.0 + 0.3 * x).collect() };
+        let mut v = vec![
+            (t_len, d, small(t_len * d, 90)), // x
+            (1, d, gain(91)),                 // norm gain
+            (d, d, small(d * d, 92)),         // x_w
+            (1, d, small(d, 93)),             // x_b
+            (d, d, small(d * d, 94)),         // z_w
+            (1, d, small(d, 95)),             // z_b
+        ];
+        for k in 0..CONV_K {
+            v.push((1, d, small(d, 96 + k as u32)));
+        }
+        v.extend([
+            (1, d, small(d, 100)),     // conv_b
+            (d, d, small(d * d, 101)), // delta_w
+            (1, d, small(d, 102)),     // delta_b
+            (d, n, small(d * n, 103)), // b_w
+            (1, n, small(n, 104)),     // b_b
+            (d, n, small(d * n, 105)), // c_w
+            (1, n, small(n, 106)),     // c_b
+            (d, n, small(d * n, 107)), // a_log
+            (1, d, small(d, 108)),     // d_skip
+            (d, d, small(d * d, 109)), // out_w
+            (1, d, small(d, 110)),     // out_b
+        ]);
+        v
+    }
+
+    #[test]
+    fn mamba_block_gradient() {
+        let (t_len, d, n) = (4, 3, 2);
+        let inputs = mamba_inputs(t_len, d, n);
+        check(&inputs, &|t, v| {
+            let p = MambaVars::from_slice(&v[1..]);
+            let out = mamba_block(t, v[0], &p);
+            let w = t.leaf(t_len, d, values(t_len * d, 111));
+            let prod = t.mul(out, w);
+            t.sum(prod)
+        });
+    }
+
+    #[test]
+    fn mamba_block_matches_the_model_crate() {
+        use tpt_llm_core::{Matrix, Module};
+        use tpt_llm_model::ssm::MambaBlock;
+        use tpt_llm_rt::SplitMix64;
+
+        const T: usize = 6;
+        const D: usize = 3;
+        const S: usize = 2;
+        let mut rng = SplitMix64::new(12);
+        let blk: MambaBlock<D, S> = MambaBlock::init(&mut rng);
+        let flat2 = |m: &[[f32; D]; D]| -> Vec<f32> { m.iter().flatten().copied().collect() };
+
+        let x: Vec<[f32; D]> = (0..T)
+            .map(|t| {
+                let mut row = [0.0f32; D];
+                for (d, v) in row.iter_mut().enumerate() {
+                    *v = libm::sinf((t * D + d) as f32 * 0.7) * 0.8;
+                }
+                row
+            })
+            .collect();
+        let mut tape = Tape::new();
+        let xv = tape.leaf(T, D, x.iter().flatten().copied().collect());
+        let mut leaves = vec![xv];
+        leaves.push(tape.leaf(1, D, blk.norm.gain.to_vec()));
+        leaves.push(tape.leaf(D, D, flat2(&blk.x_proj.weight.0)));
+        leaves.push(tape.leaf(1, D, blk.x_proj.bias.to_vec()));
+        leaves.push(tape.leaf(D, D, flat2(&blk.z_proj.weight.0)));
+        leaves.push(tape.leaf(1, D, blk.z_proj.bias.to_vec()));
+        for k in 0..CONV_K {
+            let row: Vec<f32> = blk.conv_w.iter().map(|taps| taps[k]).collect();
+            leaves.push(tape.leaf(1, D, row));
+        }
+        leaves.push(tape.leaf(1, D, blk.conv_b.to_vec()));
+        leaves.push(tape.leaf(D, D, flat2(&blk.delta_proj.weight.0)));
+        leaves.push(tape.leaf(1, D, blk.delta_proj.bias.to_vec()));
+        leaves.push(tape.leaf(
+            D,
+            S,
+            blk.b_proj.weight.0.iter().flatten().copied().collect(),
+        ));
+        leaves.push(tape.leaf(1, S, blk.b_proj.bias.to_vec()));
+        leaves.push(tape.leaf(
+            D,
+            S,
+            blk.c_proj.weight.0.iter().flatten().copied().collect(),
+        ));
+        leaves.push(tape.leaf(1, S, blk.c_proj.bias.to_vec()));
+        leaves.push(tape.leaf(D, S, blk.a_log.iter().flatten().copied().collect()));
+        leaves.push(tape.leaf(1, D, blk.d_skip.to_vec()));
+        leaves.push(tape.leaf(D, D, flat2(&blk.out_proj.weight.0)));
+        leaves.push(tape.leaf(1, D, blk.out_proj.bias.to_vec()));
+
+        let p = MambaVars::from_slice(&leaves[1..]);
+        let out = mamba_block(&mut tape, xv, &p);
+
+        let expected: Matrix<f32, T, D> = blk.forward(&Matrix(x.clone().try_into().unwrap()));
+        for (t, row) in expected.0.iter().enumerate() {
+            for (d, &e) in row.iter().enumerate() {
+                let got = tape.value(out)[t * D + d];
+                assert!(
+                    (got - e).abs() < 1e-4,
+                    "t={t} d={d}: tape {got} vs model {e}"
+                );
+            }
+        }
     }
 }

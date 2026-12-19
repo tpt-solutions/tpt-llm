@@ -23,4 +23,6 @@
 - tpt-llm-grad: tape-based reverse-mode autodiff (matmul, bias, mul, scale, GELU, softmax, cross-entropy, sum, RMSNorm, single-head causal attention); every backward rule checked against finite differences; a two-layer model trains by gradient descent in the test suite.
 - tpt-llm-grad: embedding gather, column slice and concat, multi-head causal attention, a pre-norm transformer block and `TinyLm`, with whole-model finite-difference checks.
 - tpt-llm CLI: `train --arch transformer` trains `TinyLm` on a shard.
+- tpt-llm-opt: AdamW `with_precision` (bf16, fp16, E4M3) with an f32 master copy.
+- tpt-llm-grad: Mamba block on the tape, matching the model crate to 1e-4; RWKV WKV mixing on the tape in stable softmax form; SiLU, softplus, exp and row-broadcast multiply ops.
 - tpt-llm-grad: `TinyLm` stacks transformer blocks (`layers` config, CLI `--layers`); diagonal selective state-space scan (Mamba's recurrence) with backpropagation through time, checked by finite differences.
