@@ -76,6 +76,36 @@ pub fn round_e4m3(x: f32) -> f32 {
     round_to_float(x, 3, -6, 448.0, false)
 }
 
+/// Storage precision for optimizer state and parameters.
+///
+/// Values are kept in f32 and rounded to the chosen format after each update, which
+/// emulates low-precision storage. This is a numerical model, not a fast low-precision
+/// kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Precision {
+    /// Full f32 (no rounding).
+    #[default]
+    F32,
+    /// bfloat16.
+    Bf16,
+    /// IEEE half precision.
+    F16,
+    /// FP8 E4M3 (no infinities, max 448).
+    E4M3,
+}
+
+impl Precision {
+    /// Rounds `x` to this precision.
+    pub fn round(self, x: f32) -> f32 {
+        match self {
+            Precision::F32 => x,
+            Precision::Bf16 => round_bf16(x),
+            Precision::F16 => round_f16(x),
+            Precision::E4M3 => round_e4m3(x),
+        }
+    }
+}
+
 /// AdamW: Adam with decoupled weight decay (Loshchilov & Hutter, 2019).
 #[derive(Clone, Debug)]
 pub struct AdamW {
@@ -89,13 +119,22 @@ pub struct AdamW {
     pub eps: f32,
     /// Decoupled weight decay coefficient.
     pub weight_decay: f32,
+    /// Storage precision for the parameters the caller sees. Default `F32`.
+    ///
+    /// With a reduced precision the optimizer keeps an f32 master copy of the
+    /// parameters and the moments, and writes rounded values back to the caller. Without
+    /// the master copy, updates smaller than one storage step are lost. The moments stay
+    /// f32 for the same reason: with beta2 = 0.999 a low-precision second moment does not move.
+    pub precision: Precision,
     step_count: u64,
     m: Vec<f32>,
     v: Vec<f32>,
+    master: Vec<f32>,
 }
 
 impl AdamW {
-    /// AdamW with the usual defaults (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`).
+    /// AdamW with the usual defaults (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`)
+    /// and full f32 storage.
     pub fn new(lr: f32, weight_decay: f32) -> Self {
         AdamW {
             lr,
@@ -103,10 +142,18 @@ impl AdamW {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay,
+            precision: Precision::F32,
             step_count: 0,
             m: Vec::new(),
             v: Vec::new(),
+            master: Vec::new(),
         }
+    }
+
+    /// Sets the storage precision for the parameters. See [`AdamW::precision`].
+    pub fn with_precision(mut self, precision: Precision) -> Self {
+        self.precision = precision;
+        self
     }
 
     /// Number of steps taken so far.
@@ -133,7 +180,14 @@ impl Optimizer<[f32]> for AdamW {
         let one_m_b1 = 1.0 - self.beta1;
         let one_m_b2 = 1.0 - self.beta2;
 
+        let p = self.precision;
+        let reduced = p != Precision::F32;
+        if reduced && self.master.len() != params.len() {
+            self.master = params.to_vec();
+        }
         for i in 0..params.len() {
+            // The update runs on the f32 master copy when one exists.
+            let w = if reduced { self.master[i] } else { params[i] };
             let g = grads[i];
             // m = b1*m + (1-b1)*g ; v = b2*v + (1-b2)*g^2, each a single FMA.
             self.m[i] = libm::fmaf(self.beta1, self.m[i], one_m_b1 * g);
@@ -141,8 +195,14 @@ impl Optimizer<[f32]> for AdamW {
             let m_hat = self.m[i] / bc1;
             let v_hat = self.v[i] / bc2;
             let denom = libm::sqrtf(v_hat) + self.eps;
-            let decay = self.weight_decay * params[i];
-            params[i] -= self.lr * (m_hat / denom + decay);
+            let decay = self.weight_decay * w;
+            let next = w - self.lr * (m_hat / denom + decay);
+            if reduced {
+                self.master[i] = next;
+                params[i] = p.round(next);
+            } else {
+                params[i] = next;
+            }
         }
     }
 }
@@ -505,5 +565,63 @@ mod tests {
         assert_eq!(round_bf16(1.0 + 0.011_718_75), 1.015_625);
         assert!(round_bf16(f32::NAN).is_nan());
         assert_eq!(round_bf16(f32::INFINITY), f32::INFINITY);
+    }
+
+    #[test]
+    fn f32_precision_is_the_default_and_changes_nothing() {
+        assert_eq!(AdamW::new(0.1, 0.0).precision, Precision::F32);
+        assert_eq!(Precision::F32.round(0.1), 0.1);
+    }
+
+    #[test]
+    fn bf16_storage_keeps_parameters_representable() {
+        let mut opt = AdamW::new(0.01, 0.0).with_precision(Precision::Bf16);
+        let mut x = vec![1.0f32, -2.0, 0.5];
+        for _ in 0..300 {
+            let g: Vec<f32> = x.iter().map(|v| 2.0 * v).collect(); // gradient of Σ x²
+            opt.step(&mut x, &g);
+        }
+        for v in &x {
+            assert_eq!(round_bf16(*v), *v, "parameter {v} is not bf16");
+        }
+        // Same trajectory as f32, up to rounding, and moving towards zero.
+        let mut full = AdamW::new(0.01, 0.0);
+        let mut y = vec![1.0f32, -2.0, 0.5];
+        for _ in 0..300 {
+            let g: Vec<f32> = y.iter().map(|v| 2.0 * v).collect();
+            full.step(&mut y, &g);
+        }
+        for (a, b) in x.iter().zip(&y) {
+            assert!((a - b).abs() < 0.02, "bf16 {a} vs f32 {b}");
+        }
+        assert!(x[0].abs() < 0.01 && x[2].abs() < 0.01, "{x:?}");
+    }
+
+    #[test]
+    fn second_moment_in_bf16_would_stall() {
+        // Documents why the moments stay f32: one EMA step with beta2 = 0.999 is a
+        // relative change of 0.001, below bf16 resolution (2^-8), so it rounds away.
+        let v = 0.5f32;
+        let stepped = 0.999 * v + 0.001 * 0.3;
+        assert_eq!(round_bf16(stepped), round_bf16(v));
+    }
+
+    #[test]
+    fn low_precision_stays_close_to_f32_on_a_quadratic() {
+        let run = |p: Precision| -> Vec<f32> {
+            let mut opt = AdamW::new(0.05, 0.0).with_precision(p);
+            let mut x = vec![1.0f32, -2.0, 0.5];
+            for _ in 0..100 {
+                let g: Vec<f32> = x.iter().map(|v| 2.0 * v).collect();
+                opt.step(&mut x, &g);
+            }
+            x
+        };
+        let full = run(Precision::F32);
+        for p in [Precision::Bf16, Precision::F16] {
+            for (a, b) in full.iter().zip(run(p)) {
+                assert!((a - b).abs() < 0.05, "{p:?}: {a} vs {b}");
+            }
+        }
     }
 }

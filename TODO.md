@@ -55,7 +55,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `tpt-llm-opt`: Lion
 - [x] `tpt-llm-opt`: Sophia
 - [x] `tpt-llm-opt`: Muon — Newton-Schulz, shape-aware via Matrix<R,C>.
-- [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA, bf16, fp16 and FP8 E4M3 rounding functions done. They are not yet applied inside the optimizer updates.
+- [x] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA, bf16, fp16 and FP8 E4M3 rounding functions. AdamW takes `with_precision`: reduced precision keeps an f32 master copy and rounds the parameters the caller sees; moments stay f32 (a bf16 second moment with beta2 = 0.999 does not move). Lion, Sophia and Muon do not yet take a precision setting.
 - [ ] tpt-telos proofs: update rules match paper specs — not started.
 - [x] `tpt-llm-model`: Transformer block with compile-time shape checks — Linear, RMSNorm, causal attention, GELU MLP, pre-norm block. Mamba/RWKV/hybrid not done.
 - [x] `tpt-llm-model`: Mamba, RWKV, Hybrid — CPU reference: `MambaBlock` (selective scan, sequential not parallel), `RwkvBlock` (RWKV-4 time/channel mix with the stable WKV recurrence, checked against a naive sum), `HybridBlock` (attention then Mamba). Streaming `step` API; forward equals stepwise decoding in tests. Simplifications are documented in `ssm.rs` and `rwkv.rs`.
