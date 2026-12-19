@@ -54,7 +54,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `tpt-llm-opt`: Lion
 - [x] `tpt-llm-opt`: Sophia
 - [x] `tpt-llm-opt`: Muon — Newton-Schulz, shape-aware via Matrix<R,C>.
-- [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA and bf16 rounding done; fp16/fp8 casting not done.
+- [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA, bf16, fp16 and FP8 E4M3 rounding functions done. They are not yet applied inside the optimizer updates.
 - [ ] tpt-telos proofs: update rules match paper specs — not started.
 - [x] `tpt-llm-model`: Transformer block with compile-time shape checks — Linear, RMSNorm, causal attention, GELU MLP, pre-norm block. Mamba/RWKV/hybrid not done.
 - [ ] `tpt-llm-model`: Mamba, RWKV, Hybrid
