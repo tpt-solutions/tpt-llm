@@ -6,7 +6,7 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--lr X] [--seed S]`:
+//! - `train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--gpu] [--lr X] [--seed S]`:
 //!   train with AdamW. `mlp` (default) is `BigramMlp`; `transformer` is `TinyLm`, one attention block on the autodiff tape.
 
 use std::error::Error;
@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--lr X] [--seed S]";
+  tpt-llm train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--gpu] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -183,76 +183,6 @@ fn data_dedup(args: &[String]) -> CliResult {
     ok(report)
 }
 
-fn train(args: &[String]) -> CliResult {
-    let (pos, pairs_kv, _) = match split_flags(
-        args,
-        &[
-            "--steps", "--dim", "--hidden", "--lr", "--seed", "--arch", "--heads", "--ctx",
-            "--layers", "--state",
-        ],
-        &[],
-    ) {
-        Ok(v) => v,
-        Err(e) => return usage_error(&e),
-    };
-    let [path] = pos[..] else {
-        return usage_error("train needs <shard.tpts>");
-    };
-    match flag_str(&pairs_kv, "--arch").unwrap_or("mlp") {
-        "mlp" => {}
-        "transformer" | "mamba" | "rwkv" => return train_lm(path, &pairs_kv),
-        other => return usage_error(&format!("unknown --arch {other}; use mlp or transformer")),
-    }
-    let settings = (|| -> Result<_, String> {
-        Ok((
-            value(&pairs_kv, "--steps", 300usize)?,
-            value(&pairs_kv, "--dim", 16usize)?,
-            value(&pairs_kv, "--hidden", 32usize)?,
-            value(&pairs_kv, "--lr", 0.01f32)?,
-            value(&pairs_kv, "--seed", 1u64)?,
-        ))
-    })();
-    let (steps, dim, hidden, lr, seed) = match settings {
-        Ok(v) => v,
-        Err(e) => return usage_error(&e),
-    };
-
-    let shard = MappedShard::open(path)?;
-    let reader = shard.reader()?;
-    let mut docs: Vec<Vec<u32>> = Vec::with_capacity(reader.num_docs());
-    for i in 0..reader.num_docs() {
-        docs.push(reader.doc(i)?.iter().collect());
-    }
-    let pairs = tpt_llm_model::train::pairs_from_docs(docs.iter().map(Vec::as_slice));
-    if pairs.is_empty() {
-        return usage_error("shard has no adjacent token pairs to train on");
-    }
-    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
-
-    let mut rng = tpt_llm_rt::SplitMix64::new(seed);
-    let mut model = tpt_llm_model::train::BigramMlp::init(vocab, dim, hidden, &mut rng);
-    let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
-    let mut report = format!(
-        "training on {} pairs, vocab {vocab}, {} parameters\n",
-        pairs.len(),
-        model.num_params()
-    );
-    let every = (steps / 10).max(1);
-    let mut first = f32::NAN;
-    let mut last = f32::NAN;
-    for step in 0..steps {
-        last = model.train_step(&mut opt, &pairs);
-        if step == 0 {
-            first = last;
-        }
-        if step % every == 0 || step + 1 == steps {
-            let _ = writeln!(report, "step {step:>6}  loss {last:.4}");
-        }
-    }
-    let _ = writeln!(report, "loss {first:.4} -> {last:.4}");
-    ok(report)
-}
-
 fn flag_str<'a>(pairs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
     pairs
         .iter()
@@ -261,28 +191,181 @@ fn flag_str<'a>(pairs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| *v)
 }
 
+/// Splits documents into training and validation sets. The last `val_frac` of the
+/// documents (at least one when `val_frac > 0` and there are two or more) are validation.
+/// Token IDs of each document.
+type Docs = Vec<Vec<u32>>;
+
+fn split_docs(mut docs: Docs, val_frac: f32) -> Result<(Docs, Docs), String> {
+    let n = docs.len();
+    let mut n_val = (n as f32 * val_frac).round() as usize;
+    if val_frac > 0.0 && n >= 2 {
+        n_val = n_val.max(1);
+    }
+    n_val = n_val.min(n.saturating_sub(1));
+    let val = docs.split_off(n - n_val);
+    Ok((docs, val))
+}
+
+fn parse_val_frac(pairs: &[(&str, &str)]) -> Result<f32, String> {
+    let f = value(pairs, "--val-frac", 0.1f32)?;
+    if (0.0..1.0).contains(&f) {
+        Ok(f)
+    } else {
+        Err("--val-frac must be in [0, 1)".into())
+    }
+}
+
+/// Reads every document of a shard as token IDs.
+fn read_docs(path: &str) -> Result<Vec<Vec<u32>>, Box<dyn Error>> {
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    let mut docs = Vec::with_capacity(reader.num_docs());
+    for i in 0..reader.num_docs() {
+        docs.push(reader.doc(i)?.iter().collect());
+    }
+    Ok(docs)
+}
+
+/// Builds the matrix-product backend for `--gpu`, or `None` for the CPU.
+fn make_backend(
+    use_gpu: bool,
+) -> Result<Option<Box<dyn tpt_llm_core::adapters::MatmulBackend>>, String> {
+    if !use_gpu {
+        return Ok(None);
+    }
+    #[cfg(feature = "gpu")]
+    {
+        match tpt_llm_gpu::GpuMatmul::detect() {
+            Some(gpu) => Ok(Some(Box::new(gpu))),
+            None => Err("no GPU with GEMM support was found".into()),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        Err("this build has no GPU support; rebuild tpt-llm with --features gpu".into())
+    }
+}
+
+fn train(args: &[String]) -> CliResult {
+    let (pos, kv, flags) = match split_flags(
+        args,
+        &[
+            "--steps",
+            "--dim",
+            "--hidden",
+            "--lr",
+            "--seed",
+            "--arch",
+            "--heads",
+            "--ctx",
+            "--layers",
+            "--state",
+            "--val-frac",
+        ],
+        &["--gpu"],
+    ) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [path] = pos[..] else {
+        return usage_error("train needs <shard.tpts>");
+    };
+    let use_gpu = flags.contains(&"--gpu");
+    match flag_str(&kv, "--arch").unwrap_or("mlp") {
+        "mlp" if use_gpu => usage_error("--gpu applies to --arch transformer, mamba or rwkv"),
+        "mlp" => train_mlp(path, &kv),
+        "transformer" | "mamba" | "rwkv" => train_lm(path, &kv, use_gpu),
+        other => usage_error(&format!(
+            "unknown --arch {other}; use mlp, transformer, mamba or rwkv"
+        )),
+    }
+}
+
+/// Trains the bigram MLP on a shard. Validation loss is over the held-out documents.
+fn train_mlp(path: &str, kv: &[(&str, &str)]) -> CliResult {
+    let parsed = (|| -> Result<_, String> {
+        Ok((
+            value(kv, "--steps", 300usize)?,
+            value(kv, "--dim", 16usize)?,
+            value(kv, "--hidden", 32usize)?,
+            value(kv, "--lr", 0.01f32)?,
+            value(kv, "--seed", 1u64)?,
+            parse_val_frac(kv)?,
+        ))
+    })();
+    let (steps, dim, hidden, lr, seed, val_frac) = match parsed {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+
+    let docs = read_docs(path)?;
+    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+    let (train_docs, val_docs) = match split_docs(docs, val_frac) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let pairs = tpt_llm_model::train::pairs_from_docs(train_docs.iter().map(Vec::as_slice));
+    if pairs.is_empty() {
+        return usage_error("training split has no adjacent token pairs");
+    }
+    let val_pairs = tpt_llm_model::train::pairs_from_docs(val_docs.iter().map(Vec::as_slice));
+
+    let mut rng = tpt_llm_rt::SplitMix64::new(seed);
+    let mut model = tpt_llm_model::train::BigramMlp::init(vocab, dim, hidden, &mut rng);
+    let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
+    let mut report = format!(
+        "training mlp on {} pairs, {} validation pairs, vocab {vocab}, {} parameters\n",
+        pairs.len(),
+        val_pairs.len(),
+        model.num_params()
+    );
+    let every = (steps / 10).max(1);
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    let mut val = None;
+    for step in 0..steps {
+        last = model.train_step(&mut opt, &pairs);
+        if step == 0 {
+            first = last;
+        }
+        if step % every == 0 || step + 1 == steps {
+            let _ = write!(report, "step {step:>6}  train loss {last:.4}");
+            if !val_pairs.is_empty() {
+                let v = model.loss_and_grad(&val_pairs, None);
+                let _ = write!(report, "  val loss {v:.4}");
+                val = Some(v);
+            }
+            report.push('\n');
+        }
+    }
+    write_summary(&mut report, first, last, val, vocab);
+    ok(report)
+}
+
 /// Trains `TinyLm` on a shard, with a transformer, Mamba or RWKV block stack.
 /// Each step uses one document, truncated to `--ctx` tokens, predicting every next token.
-fn train_lm(path: &str, pairs: &[(&str, &str)]) -> CliResult {
-    let arch = match flag_str(pairs, "--arch").unwrap_or("transformer") {
+fn train_lm(path: &str, kv: &[(&str, &str)], use_gpu: bool) -> CliResult {
+    let arch = match flag_str(kv, "--arch").unwrap_or("transformer") {
         "mamba" => tpt_llm_grad::lm::Arch::Mamba,
         "rwkv" => tpt_llm_grad::lm::Arch::Rwkv,
         _ => tpt_llm_grad::lm::Arch::Transformer,
     };
     let parsed = (|| -> Result<_, String> {
         Ok((
-            value(pairs, "--steps", 300usize)?,
-            value(pairs, "--dim", 16usize)?,
-            value(pairs, "--hidden", 32usize)?,
-            value(pairs, "--heads", 2usize)?,
-            value(pairs, "--ctx", 32usize)?,
-            value(pairs, "--layers", 1usize)?,
-            value(pairs, "--state", 4usize)?,
-            value(pairs, "--lr", 0.01f32)?,
-            value(pairs, "--seed", 1u32)?,
+            value(kv, "--steps", 300usize)?,
+            value(kv, "--dim", 16usize)?,
+            value(kv, "--hidden", 32usize)?,
+            value(kv, "--heads", 2usize)?,
+            value(kv, "--ctx", 32usize)?,
+            value(kv, "--layers", 1usize)?,
+            value(kv, "--state", 4usize)?,
+            value(kv, "--lr", 0.01f32)?,
+            value(kv, "--seed", 1u32)?,
+            parse_val_frac(kv)?,
         ))
     })();
-    let (steps, dim, hidden, heads, ctx, layers, state, lr, seed) = match parsed {
+    let (steps, dim, hidden, heads, ctx, layers, state, lr, seed, val_frac) = match parsed {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
@@ -295,25 +378,33 @@ fn train_lm(path: &str, pairs: &[(&str, &str)]) -> CliResult {
     if arch == tpt_llm_grad::lm::Arch::Mamba && state == 0 {
         return usage_error("--state must be at least 1");
     }
+    let backend = match make_backend(use_gpu) {
+        Ok(b) => b,
+        Err(e) => return usage_error(&e),
+    };
 
-    let shard = MappedShard::open(path)?;
-    let reader = shard.reader()?;
-    let mut sequences: Vec<Vec<usize>> = Vec::new();
-    for i in 0..reader.num_docs() {
-        let doc: Vec<usize> = reader
-            .doc(i)?
-            .iter()
-            .take(ctx + 1)
-            .map(|t| t as usize)
-            .collect();
-        if doc.len() >= 2 {
-            sequences.push(doc);
-        }
+    let docs = read_docs(path)?;
+    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+    let (train_docs, val_docs) = match split_docs(docs, val_frac) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let to_sequences = |docs: &[Vec<u32>]| -> Vec<Vec<usize>> {
+        docs.iter()
+            .map(|d| {
+                d.iter()
+                    .take(ctx + 1)
+                    .map(|&t| t as usize)
+                    .collect::<Vec<usize>>()
+            })
+            .filter(|s| s.len() >= 2)
+            .collect()
+    };
+    let train_seqs = to_sequences(&train_docs);
+    let val_seqs = to_sequences(&val_docs);
+    if train_seqs.is_empty() {
+        return usage_error("training split has no document with at least two tokens");
     }
-    if sequences.is_empty() {
-        return usage_error("shard has no document with at least two tokens");
-    }
-    let vocab = sequences.iter().flatten().copied().max().unwrap_or(0) + 1;
 
     let config = tpt_llm_grad::lm::LmConfig {
         vocab,
@@ -326,28 +417,77 @@ fn train_lm(path: &str, pairs: &[(&str, &str)]) -> CliResult {
     };
     let mut model = tpt_llm_grad::lm::TinyLm::new(config, seed);
     let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
+    let backend_name = if backend.is_some() { "GPU" } else { "CPU" };
+    let mut tape = match backend {
+        Some(b) => tpt_llm_grad::Tape::with_backend(b),
+        None => tpt_llm_grad::Tape::new(),
+    };
     let mut report = format!(
-        "training {arch:?} on {} documents, vocab {vocab}, {} parameters\n",
-        sequences.len(),
+        "training {arch:?} on {} sequences, {} validation sequences, vocab {vocab}, {} parameters, matmul on {backend_name}\n",
+        train_seqs.len(),
+        val_seqs.len(),
         model.num_params()
     );
+
     let every = (steps / 10).max(1);
     let mut first = f32::NAN;
     let mut last = f32::NAN;
+    let mut val = None;
     for step in 0..steps {
-        let seq = &sequences[step % sequences.len()];
+        let seq = &train_seqs[step % train_seqs.len()];
         let ids = &seq[..seq.len() - 1];
         let targets = &seq[1..];
-        last = model.train_step(&mut opt, ids, targets);
+        last = model.train_step_with_tape(&mut opt, ids, targets, &mut tape);
         if step == 0 {
             first = last;
         }
         if step % every == 0 || step + 1 == steps {
-            let _ = writeln!(report, "step {step:>6}  loss {last:.4}");
+            let _ = write!(report, "step {step:>6}  train loss {last:.4}");
+            if !val_seqs.is_empty() {
+                let v = mean_loss(&model, &val_seqs, &mut tape);
+                let _ = write!(report, "  val loss {v:.4}");
+                val = Some(v);
+            }
+            report.push('\n');
         }
     }
-    let _ = writeln!(report, "loss {first:.4} -> {last:.4}");
+    write_summary(&mut report, first, last, val, vocab);
+    if use_gpu {
+        let _ = writeln!(
+            report,
+            "matmul fallbacks to CPU: {}",
+            tape.backend_fallbacks()
+        );
+    }
     ok(report)
+}
+
+/// Mean per-sequence loss over `seqs`, without updating the model.
+fn mean_loss(
+    model: &tpt_llm_grad::lm::TinyLm,
+    seqs: &[Vec<usize>],
+    tape: &mut tpt_llm_grad::Tape,
+) -> f32 {
+    let total: f32 = seqs
+        .iter()
+        .map(|seq| {
+            tape.clear();
+            model.loss_with_tape(tape, &seq[..seq.len() - 1], &seq[1..])
+        })
+        .sum();
+    total / seqs.len() as f32
+}
+
+fn write_summary(report: &mut String, first: f32, last: f32, val: Option<f32>, vocab: usize) {
+    let _ = writeln!(report, "train loss {first:.4} -> {last:.4}");
+    if let Some(v) = val {
+        let _ = writeln!(
+            report,
+            "validation loss {v:.4} (perplexity {:.2}); uniform guess {:.4}",
+            v.exp(),
+            (vocab as f32).ln()
+        );
+    }
 }
 
 fn token_train(args: &[String]) -> CliResult {

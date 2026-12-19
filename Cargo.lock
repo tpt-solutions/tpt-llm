@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "tpt-llm-core",
  "tpt-llm-data",
+ "tpt-llm-gpu",
  "tpt-llm-grad",
  "tpt-llm-model",
  "tpt-llm-opt",

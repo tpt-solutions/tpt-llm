@@ -8,7 +8,13 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# Matrix products on the GPU (tpt-llm-gpu, CUDA loaded at runtime).
+gpu = ["dep:tpt-llm-gpu"]
+cuda = ["gpu", "tpt-llm-gpu/cuda"]
+
 [dependencies]
+tpt-llm-gpu = { workspace = true, optional = true }
 tpt-llm-core = { workspace = true }
 tpt-llm-grad = { workspace = true }
 tpt-llm-model = { workspace = true }

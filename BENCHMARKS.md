@@ -29,3 +29,22 @@ Corpus: 20 000 documents, 4 000 000 tokens.
 | MinHash dedup | 1.19 s (keeps 20 000) |
 
 The MinHash path is scalar. A SIMD path via tpt-math is not wired.
+
+## Training (tpt-llm train)
+
+Corpus: the repository's README, CHANGELOG, TODO and spec as 255 lines, shard vocab 512
+(`tpt-llm shard build corpus.txt corpus.tpts --vocab 512`). Transformer, dim 64, hidden 128,
+4 heads, 2 layers, context 64, 132 224 parameters, lr 0.003, validation fraction 0.1.
+
+| Run | Wall time, 200 steps | Final train loss | Validation loss |
+|---|---|---|---|
+| CPU (debug build) | 28.1 s | 5.16 | 5.44 |
+| GPU, `--features cuda` (debug build) | 8.3 s | 5.16 | 5.44 |
+
+The GPU run used tpt-gpu branch `fix/cuda-cublas-context` (e55071e) through a local
+`[patch]`, not the upstream master, and recorded 0 CPU fallbacks. Losses match the CPU run
+to four decimals. The timing covers shard reading and model setup as well as matmul.
+
+CPU, release build, 1000 steps: 3.5 s wall. Validation loss 6.29 at step 0, 4.53 at step
+999 (perplexity 93; uniform guess perplexity 512). Training loss is noisy because each
+step uses one document.

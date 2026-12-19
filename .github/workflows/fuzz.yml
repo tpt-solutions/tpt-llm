@@ -1,0 +1,24 @@
+name: Fuzz
+# libFuzzer needs Linux (the sanitizer runtime does not link on Windows MSVC).
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+jobs:
+  shard-reader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run the shard reader fuzz target
+        working-directory: crates/tpt-llm-shard/fuzz
+        run: cargo +nightly fuzz run shard_reader -- -max_total_time=300
+      - name: Keep any crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-reader-crash
+          path: crates/tpt-llm-shard/fuzz/artifacts/
+          if-no-files-found: ignore

@@ -175,6 +175,12 @@ impl Tape {
         self.fallbacks
     }
 
+    /// Removes all recorded nodes, keeping the backend and the fallback count, so one tape
+    /// can be reused across training steps.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
     /// Number of recorded nodes.
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -2346,5 +2352,27 @@ mod tests {
         assert!(grads.get(params[0]).is_some());
         assert_eq!(tape.backend_fallbacks(), calls.get());
         assert!(tape.backend_fallbacks() > 0);
+    }
+
+    #[test]
+    fn clear_allows_reuse_and_keeps_the_backend() {
+        let calls = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let mut tape = Tape::with_backend(alloc::boxed::Box::new(CountingBackend {
+            calls: calls.clone(),
+            fail: false,
+        }));
+        let mut first = None;
+        for _ in 0..3 {
+            tape.clear();
+            assert!(tape.is_empty());
+            let (loss, _) = model_loss(&mut tape);
+            let value = tape.scalar(loss);
+            match first {
+                None => first = Some(value),
+                Some(f) => assert!((f - value).abs() < 1e-6),
+            }
+        }
+        // Each forward pass makes two products; the backend survives the clears.
+        assert_eq!(calls.get(), 6);
     }
 }

@@ -250,10 +250,22 @@ impl TinyLm {
     /// Mean cross-entropy of predicting `targets[i]` at position `i`, and its gradient
     /// with respect to every parameter written into `grad`.
     pub fn loss_and_grad(&self, ids: &[usize], targets: &[usize], grad: &mut [f32]) -> f32 {
+        let mut tape = Tape::new();
+        self.grad_with_tape(&mut tape, ids, targets, grad)
+    }
+
+    /// As [`TinyLm::loss_and_grad`], recording on a caller's tape. Clear it between calls
+    /// with [`Tape::clear`]; a backend set on the tape is used for the matrix products.
+    pub fn grad_with_tape(
+        &self,
+        tape: &mut Tape,
+        ids: &[usize],
+        targets: &[usize],
+        grad: &mut [f32],
+    ) -> f32 {
         assert_eq!(ids.len(), targets.len(), "one target per input");
         assert_eq!(grad.len(), self.params.len(), "grad buffer size");
-        let mut tape = Tape::new();
-        let (logits, leaves) = self.forward(&mut tape, ids);
+        let (logits, leaves) = self.forward(tape, ids);
         let loss = tape.cross_entropy(logits, targets);
         let grads = tape.backward(loss);
         let mut offset = 0;
@@ -269,6 +281,20 @@ impl TinyLm {
         tape.scalar(loss)
     }
 
+    /// Mean cross-entropy without a gradient, for evaluation on held-out data.
+    pub fn loss(&self, ids: &[usize], targets: &[usize]) -> f32 {
+        let mut tape = Tape::new();
+        self.loss_with_tape(&mut tape, ids, targets)
+    }
+
+    /// As [`TinyLm::loss`], recording on a caller's tape.
+    pub fn loss_with_tape(&self, tape: &mut Tape, ids: &[usize], targets: &[usize]) -> f32 {
+        assert_eq!(ids.len(), targets.len(), "one target per input");
+        let (logits, _) = self.forward(tape, ids);
+        let loss = tape.cross_entropy(logits, targets);
+        tape.scalar(loss)
+    }
+
     /// One optimiser step on a single sequence. Returns the loss before the step.
     pub fn train_step<O: Optimizer<[f32]>>(
         &mut self,
@@ -276,8 +302,21 @@ impl TinyLm {
         ids: &[usize],
         targets: &[usize],
     ) -> f32 {
+        let mut tape = Tape::new();
+        self.train_step_with_tape(opt, ids, targets, &mut tape)
+    }
+
+    /// As [`TinyLm::train_step`], recording on a caller's tape (cleared first).
+    pub fn train_step_with_tape<O: Optimizer<[f32]>>(
+        &mut self,
+        opt: &mut O,
+        ids: &[usize],
+        targets: &[usize],
+        tape: &mut Tape,
+    ) -> f32 {
+        tape.clear();
         let mut grad = vec![0.0f32; self.params.len()];
-        let loss = self.loss_and_grad(ids, targets, &mut grad);
+        let loss = self.grad_with_tape(tape, ids, targets, &mut grad);
         opt.step(&mut self.params, &grad);
         loss
     }
