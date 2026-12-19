@@ -20,3 +20,4 @@
 - tpt-llm-model: Mamba, RWKV-4 and hybrid attention+Mamba blocks (CPU reference, streaming step API).
 - tpt-llm-gpu: GEMM on CUDA through tpt-gpu-primitives (feature `cuda`); needs the upstream fixes in patches/tpt-gpu-cuda-fixes.patch.
 - tpt-llm-model: optional `crucible` feature lowers a transformer block to a TPT-IR graph.
+- tpt-llm-grad: tape-based reverse-mode autodiff (matmul, bias, mul, scale, GELU, softmax, cross-entropy, sum); every backward rule checked against finite differences; a two-layer model trains by gradient descent in the test suite.

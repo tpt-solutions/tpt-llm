@@ -11,6 +11,7 @@ members = [
     "crates/tpt-llm-scale",
     "crates/tpt-llm-rt",
     "crates/tpt-llm-gpu",
+    "crates/tpt-llm-grad",
 ]
 
 [workspace.package]
@@ -35,3 +36,4 @@ tpt-llm-opt = { version = "0.1.0", path = "crates/tpt-llm-opt" }
 tpt-llm-scale = { version = "0.1.0", path = "crates/tpt-llm-scale" }
 tpt-llm-rt = { version = "0.1.0", path = "crates/tpt-llm-rt" }
 tpt-llm-gpu = { version = "0.1.0", path = "crates/tpt-llm-gpu" }
+tpt-llm-grad = { version = "0.1.0", path = "crates/tpt-llm-grad" }

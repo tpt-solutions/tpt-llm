@@ -1,0 +1,15 @@
+[package]
+name = "tpt-llm-grad"
+description = "Tape-based reverse-mode autodiff over f32 matrices for tpt-llm, with finite-difference checked ops."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+libm = "0.2"
+
+[lints]
+workspace = true

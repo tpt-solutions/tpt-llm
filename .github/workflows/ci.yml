@@ -14,7 +14,7 @@ jobs:
       - run: cargo test --workspace
       - name: no_std build
         run: |
-          cargo build -p tpt-llm-core -p tpt-llm-token -p tpt-llm-model -p tpt-llm-opt -p tpt-llm-rt --target thumbv6m-none-eabi
+          cargo build -p tpt-llm-core -p tpt-llm-token -p tpt-llm-model -p tpt-llm-opt -p tpt-llm-rt -p tpt-llm-grad --target thumbv6m-none-eabi
   deny:
     runs-on: ubuntu-latest
     steps:
