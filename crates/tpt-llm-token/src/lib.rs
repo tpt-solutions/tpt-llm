@@ -41,6 +41,8 @@ pub enum ModelError {
     InvalidUtf8,
     /// The model contained no usable pieces.
     NoPieces,
+    /// A text model file could not be parsed.
+    Malformed,
 }
 
 /// Calls `f` once per word. A word starts at each ASCII whitespace byte
@@ -459,6 +461,121 @@ impl StreamingTokenizer for Unigram {
     }
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+        out.push(char::from(b"0123456789abcdef"[usize::from(b & 0xF)]));
+    }
+    out
+}
+
+fn from_hex(s: &str) -> Result<Vec<u8>, ModelError> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return Err(ModelError::Malformed);
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ModelError::Malformed))
+        .collect()
+}
+
+impl Bpe {
+    /// Serializes to a line-based text format: a header, then one `left right` pair per
+    /// merge in the order learned.
+    pub fn to_text(&self) -> String {
+        let mut by_id: Vec<((u32, u32), u32)> =
+            self.merges.iter().map(|(&p, &id)| (p, id)).collect();
+        by_id.sort_by_key(|&(_, id)| id);
+        let mut out = String::from("tpt-bpe v1\n");
+        for ((a, b), _) in by_id {
+            out.push_str(&alloc::format!("{a} {b}\n"));
+        }
+        out
+    }
+
+    /// Parses the output of [`Bpe::to_text`].
+    pub fn from_text(text: &str) -> Result<Bpe, ModelError> {
+        let mut lines = text.lines();
+        if lines.next() != Some("tpt-bpe v1") {
+            return Err(ModelError::Malformed);
+        }
+        let mut token_bytes: Vec<Vec<u8>> =
+            (0..BYTE_TOKENS).map(|b| alloc::vec![b as u8]).collect();
+        let mut merges = BTreeMap::new();
+        for line in lines {
+            let mut parts = line.split_whitespace();
+            let a: u32 = parts
+                .next()
+                .and_then(|t| t.parse().ok())
+                .ok_or(ModelError::Malformed)?;
+            let b: u32 = parts
+                .next()
+                .and_then(|t| t.parse().ok())
+                .ok_or(ModelError::Malformed)?;
+            let (ta, tb) = (
+                token_bytes
+                    .get(a as usize)
+                    .ok_or(ModelError::Malformed)?
+                    .clone(),
+                token_bytes
+                    .get(b as usize)
+                    .ok_or(ModelError::Malformed)?
+                    .clone(),
+            );
+            let id = token_bytes.len() as u32;
+            let mut joined = ta;
+            joined.extend_from_slice(&tb);
+            token_bytes.push(joined);
+            merges.insert((a, b), id);
+        }
+        Ok(Bpe {
+            token_bytes,
+            merges,
+        })
+    }
+}
+
+impl Unigram {
+    /// Serializes to text: a header with the SentencePiece flag, then one `score-bits hex-bytes`
+    /// line per piece. Scores are stored as f32 bit patterns, so the round trip is exact.
+    pub fn to_text(&self) -> String {
+        let mode = if self.sentencepiece { "sp" } else { "raw" };
+        let mut out = alloc::format!("tpt-unigram v1 {mode}\n");
+        for (bytes, score) in &self.pieces {
+            out.push_str(&alloc::format!(
+                "{:08x} {}\n",
+                score.to_bits(),
+                to_hex(bytes)
+            ));
+        }
+        out
+    }
+
+    /// Parses the output of [`Unigram::to_text`].
+    pub fn from_text(text: &str) -> Result<Unigram, ModelError> {
+        let mut lines = text.lines();
+        let header = lines.next().ok_or(ModelError::Malformed)?;
+        let sentencepiece = match header {
+            "tpt-unigram v1 sp" => true,
+            "tpt-unigram v1 raw" => false,
+            _ => return Err(ModelError::Malformed),
+        };
+        let mut pieces = Vec::new();
+        for line in lines {
+            let mut parts = line.split_whitespace();
+            let bits = u32::from_str_radix(parts.next().ok_or(ModelError::Malformed)?, 16)
+                .map_err(|_| ModelError::Malformed)?;
+            let bytes = from_hex(parts.next().unwrap_or(""))?;
+            pieces.push((bytes, f32::from_bits(bits)));
+        }
+        if pieces.is_empty() {
+            return Err(ModelError::NoPieces);
+        }
+        Ok(Unigram::new(pieces, sentencepiece))
+    }
+}
+
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ModelError> {
     let mut value = 0u64;
     let mut shift = 0u32;
@@ -708,6 +825,35 @@ mod tests {
         let ids = uni.encode("hi!");
         assert_eq!(uni.decode(&ids), "hi!");
         assert_eq!(uni.decode(&uni.encode("hi")), "hi");
+    }
+
+    #[test]
+    fn bpe_text_roundtrip() {
+        let bpe = Bpe::train(&["the cat sat on the mat the cat"], 300);
+        let restored = Bpe::from_text(&bpe.to_text()).expect("parses");
+        assert_eq!(restored, bpe);
+        assert_eq!(restored.encode("the cat"), bpe.encode("the cat"));
+    }
+
+    #[test]
+    fn unigram_text_roundtrip() {
+        let model = Unigram::train(&["low lower lowest low"], 16, 6, true, 3);
+        let restored = Unigram::from_text(&model.to_text()).expect("parses");
+        assert_eq!(restored, model);
+        assert_eq!(restored.encode("lower"), model.encode("lower"));
+    }
+
+    #[test]
+    fn text_models_reject_garbage() {
+        assert_eq!(Bpe::from_text("nope"), Err(ModelError::Malformed));
+        assert_eq!(
+            Bpe::from_text("tpt-bpe v1\n999 1\n"),
+            Err(ModelError::Malformed)
+        );
+        assert_eq!(
+            Unigram::from_text("tpt-unigram v1 raw\nzz 00\n"),
+            Err(ModelError::Malformed)
+        );
     }
 
     #[test]
