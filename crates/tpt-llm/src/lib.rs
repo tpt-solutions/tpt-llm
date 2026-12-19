@@ -1,1 +1,227 @@
 //! tpt-llm orchestrator CLI and integration layer.
+//!
+//! Subcommands:
+//! - `shard build <input.txt> <out.tpts> [--vocab N]`: BPE-tokenize one document per line into a shard.
+//! - `data dedup <shard.tpts> [--minhash]`: report what exact (and optionally near-) dedup keeps.
+//! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
+//! - `train`: not implemented yet; exits with status 2.
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use tpt_llm_core::StreamingTokenizer;
+use tpt_llm_data::{dedup_exact, dedup_minhash, MinHashConfig};
+use tpt_llm_scale::{simulate_data_parallel, DpConfig};
+use tpt_llm_shard::{mmap::MappedShard, write_file, Dtype};
+use tpt_llm_token::Bpe;
+
+/// Outcome of a CLI invocation: text for stdout, plus an exit status.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output {
+    /// Text to print.
+    pub stdout: String,
+    /// Process exit status.
+    pub status: i32,
+}
+
+type CliResult = Result<Output, Box<dyn Error>>;
+
+const USAGE: &str = "usage:
+  tpt-llm shard build <input.txt> <out.tpts> [--vocab N]
+  tpt-llm data dedup <shard.tpts> [--minhash]
+  tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
+  tpt-llm train";
+
+fn ok(stdout: String) -> CliResult {
+    Ok(Output { stdout, status: 0 })
+}
+
+fn usage_error(msg: &str) -> CliResult {
+    Ok(Output {
+        stdout: format!("error: {msg}\n{USAGE}\n"),
+        status: 2,
+    })
+}
+
+/// Positional arguments, `(flag, value)` pairs, and bare flags.
+type ParsedFlags<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>, Vec<&'a str>);
+
+/// Parses `--flag value` pairs and bare flags out of `args`, returning the
+/// positional arguments.
+fn split_flags<'a>(
+    args: &'a [String],
+    valued: &[&str],
+    bare: &[&str],
+) -> Result<ParsedFlags<'a>, String> {
+    let mut positional = Vec::new();
+    let mut pairs = Vec::new();
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if valued.contains(&a) {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} needs a value"))?;
+            pairs.push((a, v.as_str()));
+            i += 2;
+        } else if bare.contains(&a) {
+            flags.push(a);
+            i += 1;
+        } else if a.starts_with("--") {
+            return Err(format!("unknown flag {a}"));
+        } else {
+            positional.push(a);
+            i += 1;
+        }
+    }
+    Ok((positional, pairs, flags))
+}
+
+fn value<T: std::str::FromStr>(
+    pairs: &[(&str, &str)],
+    name: &str,
+    default: T,
+) -> Result<T, String> {
+    match pairs.iter().rev().find(|(k, _)| *k == name) {
+        Some((_, v)) => v
+            .parse()
+            .map_err(|_| format!("{name} expects a number, got {v}")),
+        None => Ok(default),
+    }
+}
+
+/// Runs the CLI with `args` (excluding the program name).
+pub fn run(args: &[String]) -> CliResult {
+    match args.split_first() {
+        None => usage_error("no command given"),
+        Some((cmd, rest)) => match cmd.as_str() {
+            "shard" => match rest.split_first() {
+                Some((sub, tail)) if sub == "build" => shard_build(tail),
+                _ => usage_error("expected `shard build`"),
+            },
+            "data" => match rest.split_first() {
+                Some((sub, tail)) if sub == "dedup" => data_dedup(tail),
+                _ => usage_error("expected `data dedup`"),
+            },
+            "scale" => match rest.split_first() {
+                Some((sub, tail)) if sub == "simulate" => scale_simulate(tail),
+                _ => usage_error("expected `scale simulate`"),
+            },
+            "train" => Ok(Output {
+                stdout: "error: `train` is not implemented yet (needs tpt-gpu or tpt-crucible)\n"
+                    .into(),
+                status: 2,
+            }),
+            other => usage_error(&format!("unknown command {other}")),
+        },
+    }
+}
+
+fn shard_build(args: &[String]) -> CliResult {
+    let (pos, pairs, _) = match split_flags(args, &["--vocab"], &[]) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [input, out] = pos[..] else {
+        return usage_error("shard build needs <input.txt> <out.tpts>");
+    };
+    let vocab: usize = match value(&pairs, "--vocab", 512) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let text = std::fs::read_to_string(input)?;
+    let docs: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let bpe = Bpe::train(&docs, vocab);
+    let encoded: Vec<Vec<u32>> = docs.iter().map(|d| bpe.encode(d)).collect();
+    // Use 16-bit tokens when every ID fits.
+    let dtype = if bpe.vocab_size() <= usize::from(u16::MAX) + 1 {
+        Dtype::U16
+    } else {
+        Dtype::U32
+    };
+    write_file(Path::new(out), dtype, encoded.iter().map(Vec::as_slice))?;
+    ok(format!(
+        "wrote {out}: {} docs, vocab {}, dtype {:?}\n",
+        docs.len(),
+        bpe.vocab_size(),
+        dtype
+    ))
+}
+
+fn data_dedup(args: &[String]) -> CliResult {
+    let (pos, _, flags) = match split_flags(args, &[], &["--minhash"]) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [path] = pos[..] else {
+        return usage_error("data dedup needs <shard.tpts>");
+    };
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    let exact = dedup_exact(&reader)?;
+    let mut report = format!(
+        "{} docs, exact dedup keeps {}\n",
+        reader.num_docs(),
+        exact.iter().filter(|&&k| k).count()
+    );
+    if flags.contains(&"--minhash") {
+        let near = dedup_minhash(&reader, MinHashConfig::default())?;
+        let _ = writeln!(
+            report,
+            "minhash dedup keeps {}",
+            near.iter().filter(|&&k| k).count()
+        );
+    }
+    ok(report)
+}
+
+fn scale_simulate(args: &[String]) -> CliResult {
+    let (_, pairs, _) = match split_flags(args, &["--world", "--quorum", "--steps", "--drop"], &[])
+    {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let parsed = (|| -> Result<_, String> {
+        let world: usize = value(&pairs, "--world", 4)?;
+        let quorum: usize = value(&pairs, "--quorum", 2)?;
+        let steps: usize = value(&pairs, "--steps", 200)?;
+        if quorum == 0 || quorum > world {
+            return Err("need 1 <= --quorum <= --world".into());
+        }
+        let mut faults = Vec::new();
+        for (_, v) in pairs.iter().filter(|(k, _)| *k == "--drop") {
+            let (s, r) = v.split_once(':').ok_or("--drop expects STEP:RANK")?;
+            let step: usize = s.parse().map_err(|_| format!("bad step in --drop {v}"))?;
+            let rank: usize = r.parse().map_err(|_| format!("bad rank in --drop {v}"))?;
+            faults.push((step, rank));
+        }
+        Ok((world, quorum, steps, faults))
+    })();
+    let (world, quorum, steps, faults) = match parsed {
+        Ok(p) => p,
+        Err(e) => return usage_error(&e),
+    };
+    let cfg = DpConfig {
+        world,
+        quorum,
+        steps,
+        shards: 8,
+        samples_per_shard: 32,
+        lr: 0.1,
+        seed: 3,
+    };
+    match simulate_data_parallel(cfg, &faults) {
+        Ok(report) => ok(format!(
+            "final loss {:.6}, alive ranks {:?}, weights {:?}\n",
+            report.loss.last().copied().unwrap_or(f32::NAN),
+            report.alive,
+            report.weights
+        )),
+        Err(e) => Ok(Output {
+            stdout: format!("error: simulation failed: {e:?}\n"),
+            status: 1,
+        }),
+    }
+}
