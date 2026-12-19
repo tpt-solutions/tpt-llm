@@ -3,6 +3,7 @@
 Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 
 ## Decisions
+- Git dependencies are allowed for the ecosystem repos (decided by the user). Each needs its dependency tree checked against deny.toml. deny.toml checks all optional features (`[graph] all-features`).
 - Ecosystem repos exist on GitHub: tpt-gpu, tpt-crucible, tpt-archon, tpt-anima (github.com/tpt-solutions/*) and tpt-tessera (github.com/tpt-labs/tpt-tessera). None is on crates.io. Adapters stay trait-only until their APIs are reviewed; git deps need allow-git entries in deny.toml.
 - Licence: `MIT OR Apache-2.0`, TPT Solutions. No Apache-only dependencies (cargo-deny enforced).
 - No Parquet/Arrow support: Apache-only `arrow`/`parquet` are banned and the training path uses flat token shards (`tpt-llm-shard`). Raw corpora are converted to shards outside this repo.
@@ -58,8 +59,8 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [ ] tpt-telos proofs: update rules match paper specs — not started.
 - [x] `tpt-llm-model`: Transformer block with compile-time shape checks — Linear, RMSNorm, causal attention, GELU MLP, pre-norm block. Mamba/RWKV/hybrid not done.
 - [ ] `tpt-llm-model`: Mamba, RWKV, Hybrid
-- [ ] Graph lowering to tpt-gpu backend — not started. tpt-gpu (github.com/tpt-solutions/tpt-gpu) is MIT OR Apache-2.0 WITH LLVM-exception; a git dependency needs an allow-git entry in deny.toml.
-- [ ] Graph lowering to tpt-crucible backend — not started. tpt-crucible is on GitHub; its allow-git entry already exists in deny.toml.
+- [ ] Graph lowering to tpt-gpu backend — not started. Target: tpt-gpu-primitives needs a GPU runtime (GpuBuffer, device), which is not available in this environment, so it is not wired. tpt-gpu (github.com/tpt-solutions/tpt-gpu) is MIT OR Apache-2.0 WITH LLVM-exception; a git dependency needs an allow-git entry in deny.toml.
+- [x] Graph lowering to tpt-crucible backend — `tpt-llm-model` feature `crucible` lowers a TransformerBlock to a TPT-IR graph (tpt-crucible-common, git dep), validated and round-tripped. The backend that executes the graph is in tpt-crucible and not tested here.
 - [ ] Milestone: train 125M model on one node with verified optimizer steps
 
 ## Phase 4: Scale (wk 11-14)
