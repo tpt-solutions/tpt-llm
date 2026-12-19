@@ -1,0 +1,136 @@
+tpt-llm: Design Specification, Purpose, and Need
+1. Purpose and Vision
+tpt-llm is a pure-Rust, mathematically verified, zero-copy orchestration layer for Large Language Model (LLM) pretraining, fine-tuning, and inference.
+Its purpose is to shift LLM development from a fragile, dynamic, Python-scripting paradigm into a deterministic, systems-level engineering discipline. By acting as the central orchestrator, tpt-llm unifies the tpt-solutions ecosystem—leveraging proof-native storage (tpt-archon), verified numerics (tpt-math), hardware-agnostic compilation (tpt-crucible), and decentralized ambient compute (tpt-tessera)—to create the most rigorous, memory-safe, and scalable AI training infrastructure in existence.
+2. The Need (Problem Statement)
+The current LLM ecosystem is dominated by Python and PyTorch. While this ecosystem has driven rapid research, it has introduced severe systemic bottlenecks and risks at scale:
+Silent Numerical Instability: Python/PyTorch optimizers and attention kernels often suffer from subtle floating-point inaccuracies (e.g., epsilon placement, fp16/bf16 overflow) that cause silent model divergence at scale.
+Memory and I/O Bottlenecks: Data loading in Python involves GIL contention, high memory overhead, and complex serialization. Trillion-token deduplication and shuffling are computationally prohibitive.
+Runtime Shape Errors: Dynamic computation graphs hide tensor shape mismatches until runtime, leading to wasted compute hours and fragile training loops.
+Centralized Scaling Fragility: Distributed training frameworks (Megatron-LM, DeepSpeed) are notoriously complex. A single straggler node or network partition in a centralized parameter-server model can crash an entire multi-billion-dollar training run.
+Licensing and Dependency Bloat: The Rust ML ecosystem (e.g., candle, burn) often relies on C/C++ bindings (cc, bindgen) or carries transitive dependencies with incompatible or overly permissive licenses (Apache-only, copyleft), violating strict clean-room and MIT-only mandates.
+The tpt-llm Solution: A vertically integrated, pure-Rust stack that treats LLM training not as a scripting exercise, but as a verifiable, zero-copy, distributed systems problem.
+3. Core Design Principles (The Mandates)
+To ensure tpt-llm remains true to the tpt-solutions philosophy, the following constraints are strictly enforced:
+Pure Rust Execution: No C/C++/CUDA bindings via cc or bindgen. All hardware acceleration is routed exclusively through tpt-gpu and tpt-crucible.
+Strict MIT Licensing: Zero Apache-only, GPL, or copyleft dependencies. Enforced at the CI level via cargo-deny.
+no_std First: Core traits, math, and tensor abstractions must be #![no_std] compatible, allowing execution in tpt-anima (zero-legacy runtime) or embedded edge environments.
+Verification-First: Core mathematical invariants (optimizer updates, tokenizer byte-fallback, tensor shape rules) must be formally verifiable via tpt-telos.
+Zero-Copy by Default: No unnecessary allocations. Data pipelines must memory-map and stream directly into compute kernels.
+4. Architectural Design Spec
+tpt-llm is structured as a Cargo workspace. The root tpt-llm acts as the CLI orchestrator and integration layer, while the heavy lifting is delegated to specialized sub-crates.
+4.1. tpt-llm-data (Pretraining Data Pipeline)
+Purpose: Zero-copy, high-throughput data loading, shuffling, and deduplication.
+Design:
+Integrates directly with tpt-archon to memory-map Parquet/Arrow files.
+Streams token IDs directly into the training loop with zero intermediate allocations.
+Utilizes tpt-math SIMD primitives for massive-scale exact and fuzzy (MinHash/LSH) deduplication.
+Key Trait: ZeroCopyStream<Item = TokenBatch>
+4.2. tpt-llm-token (Tokenization)
+Purpose: Clean-room, streaming, multimodal tokenization with strict memory bounds.
+Design:
+Implements BPE, Unigram, and SentencePiece algorithms in pure Rust.
+Guarantees O(1) memory overhead per token during streaming.
+Verification: Uses tpt-telos to mathematically prove that byte-fallback invariants hold and no token exceeds the defined context window.
+Key Trait: StreamingTokenizer
+4.3. tpt-llm-model (Model Architectures)
+Purpose: Compile-time shape checking and hardware-agnostic architecture definition.
+Design:
+Defines architectures (Transformer, Mamba, RWKV, Hybrid) using pure Rust traits.
+Enforces tensor shape invariants at compile time, eliminating runtime shape errors.
+Execution: Does not execute kernels directly. Instead, it compiles the architecture graph down to optimized instructions via tpt-crucible (for FPGAs/photonic meshes) and tpt-gpu.
+Key Trait: Module<ShapeIn, ShapeOut>
+4.4. tpt-llm-opt (Optimizers)
+Purpose: Mathematically verified, numerically stable parameter updates.
+Design:
+Implements AdamW, Lion, Sophia, and Muon.
+Built entirely on tpt-math, providing explicit control over FMA (Fused Multiply-Add), precision casting (bf16/fp16/fp8), and epsilon placement to prevent silent NaN propagation.
+Verification: Update rules are formally proven via tpt-telos to exactly match their theoretical paper specifications.
+Key Trait: Optimizer<Parameters>
+4.5. tpt-llm-scale (Distributed Orchestration)
+Purpose: Fault-tolerant, decentralized 3D parallelism (Data, Tensor, Pipeline).
+Design:
+Replaces centralized parameter servers with tpt-tessera's decentralized, ambient peer-to-peer networking.
+Utilizes dynamic quorum consensus to manage tensor slicing and gradient reduction.
+Fault Tolerance: If a node drops, the quorum dynamically re-routes the tensor slices to surviving nodes without halting the training loop.
+Key Trait: DistributedContext
+5. Ecosystem Integration Map
+tpt-llm does not exist in isolation; it is the apex orchestrator of the tpt-solutions AI stack.
+[ Vertical / Application Layer ]
+      tpt-llm (Orchestrator CLI & Integration)
+             │
+             ├── tpt-llm-data ──────► tpt-archon (Zero-copy storage)
+             ├── tpt-llm-token ─────► tpt-telos (Verification)
+             ├── tpt-llm-model ─────► tpt-crucible (HW-agnostic compiler)
+             │                        tpt-gpu (GPU execution)
+             ├── tpt-llm-opt ───────► tpt-math (Verified numerics)
+             └── tpt-llm-scale ─────► tpt-tessera (P2P ambient compute)
+             │
+[ Runtime Layer ]
+             └──────────────────────► tpt-anima (Zero-legacy AI runtime)
+
+6. Governance and Dependency Enforcement
+To guarantee the "Pure Rust" and "Strict MIT" mandates, the root repository will include a rigorous deny.toml for cargo-deny.
+# tpt-llm/deny.toml
+[advisories]
+db-path = "~/.cargo/advisory-db"
+vulnerability = "deny"
+
+[licenses]
+# Strictly allow MIT and dual MIT/Apache-2.0. 
+# Explicitly deny Apache-only, GPL, AGPL, and copyleft.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0", # Required for Unicode data tables
+]
+deny = [
+    "GPL-1.0", "GPL-2.0", "GPL-3.0",
+    "AGPL-1.0", "AGPL-3.0",
+    "LGPL-2.0", "LGPL-2.1", "LGPL-3.0",
+]
+# Custom check to ensure no crate is Apache-2.0 ONLY
+# (This requires a custom cargo-deny script or relying on the 
+# ecosystem standard where Apache is almost always dual-licensed).
+
+[bans]
+# Ban C/C++ compilation to enforce Pure Rust
+deny = [
+    { name = "cc", wrappers = ["*"] },
+    { name = "bindgen", wrappers = ["*"] },
+    { name = "cmake", wrappers = ["*"] },
+]
+
+7. Threat Model & Risk Mitigation
+Threat / Risk
+Mitigation Strategy in tpt-llm
+Silent Numerical Divergence
+Optimizers (tpt-llm-opt) use explicit FMA and precision controls via tpt-math. Invariants are proven via tpt-telos.
+OOM during Data Loading
+tpt-llm-data uses tpt-archon for zero-copy mmap. No intermediate buffers are allocated in the hot path.
+Runtime Shape Mismatches
+tpt-llm-model uses Rust's type system to enforce tensor shape invariants at compile time.
+Straggler Nodes / Cluster Failure
+tpt-llm-scale uses tpt-tessera's dynamic quorum to re-route work instantly, avoiding centralized single points of failure.
+License Contamination
+cargo-deny strictly blocks non-MIT and C-binding dependencies at the CI level.
+8. Roadmap and Milestones
+Phase 1: Foundation & Governance (Weeks 1-2)
+Initialize tpt-llm workspace in tpt-solutions.
+Configure cargo-deny with strict MIT and Pure Rust rules.
+Define core #![no_std] traits in tpt-llm-core (Tensor, Module, Optimizer).
+Phase 2: The Pipeline (Weeks 3-6)
+Implement tpt-llm-data integrating tpt-archon for zero-copy Parquet streaming.
+Implement tpt-llm-token with clean-room BPE and tpt-telos verified byte-fallback.
+Milestone: Successfully stream 100GB of deduplicated text into memory-mapped token batches with zero OOM.
+Phase 3: The Math & Execution (Weeks 7-10)
+Implement tpt-llm-opt (AdamW, Lion) using tpt-math.
+Implement tpt-llm-model (basic Transformer block) with compile-time shape checking.
+Route tensor operations through tpt-crucible and tpt-gpu.
+Milestone: Train a small (125M parameter) model on a single node with mathematically verified optimizer steps.
+Phase 4: The Scale (Weeks 11-14)
+Implement tpt-llm-scale integrating tpt-tessera.
+Implement 3D parallelism (Data, Tensor, Pipeline) using decentralized quorum consensus.
+Milestone: Successfully train a model across a heterogeneous, simulated ambient compute cluster, gracefully handling simulated node dropouts without crashing the training loop.
+9. Conclusion
+tpt-llm is not merely "another Rust LLM library." It is a mathematically verified, zero-copy, decentralized AI training infrastructure. By strictly adhering to pure Rust, MIT-only licensing, and leveraging the full depth of the tpt-solutions ecosystem, tpt-llm will establish a new gold standard for how foundation models are built, trained, and scaled—prioritizing absolute correctness, memory safety, and hardware-agnostic execution.

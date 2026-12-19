@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tpt-llm",
+    "crates/tpt-llm-core",
+    "crates/tpt-llm-data",
+    "crates/tpt-llm-shard",
+    "crates/tpt-llm-token",
+    "crates/tpt-llm-model",
+    "crates/tpt-llm-opt",
+    "crates/tpt-llm-scale",
+    "crates/tpt-llm-rt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+authors = ["TPT Solutions"]
+repository = "https://github.com/tpt-solutions/tpt-llm"
+readme = "README.md"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.dependencies]
+tpt-llm-core = { version = "0.1.0", path = "crates/tpt-llm-core", default-features = false }
+tpt-llm-data = { version = "0.1.0", path = "crates/tpt-llm-data" }
+tpt-llm-shard = { version = "0.1.0", path = "crates/tpt-llm-shard" }
+tpt-llm-token = { version = "0.1.0", path = "crates/tpt-llm-token" }
+tpt-llm-model = { version = "0.1.0", path = "crates/tpt-llm-model" }
+tpt-llm-opt = { version = "0.1.0", path = "crates/tpt-llm-opt" }
+tpt-llm-scale = { version = "0.1.0", path = "crates/tpt-llm-scale" }
+tpt-llm-rt = { version = "0.1.0", path = "crates/tpt-llm-rt" }
