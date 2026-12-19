@@ -47,6 +47,18 @@ enum Op {
     CrossEntropy(usize, Vec<usize>),
     /// Sum of all entries, a 1×1 result.
     Sum(usize),
+    /// RMSNorm over each row: `x / sqrt(mean(x²) + eps) * gain`, gain is `1×cols`.
+    RmsNorm {
+        x: usize,
+        gain: usize,
+        eps: f32,
+    },
+    /// Single-head causal attention `softmax(mask(q kᵀ / √d)) v`, all `T×d`.
+    CausalAttention {
+        q: usize,
+        k: usize,
+        v: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +253,60 @@ impl Tape {
         self.push(1, 1, vec![s], Op::Sum(a.0))
     }
 
+    /// RMSNorm over each row, scaled by a `1×cols` gain.
+    pub fn rms_norm(&mut self, x: Var, gain: Var, eps: f32) -> Var {
+        let (r, c) = self.shape(x);
+        assert_eq!(self.shape(gain), (1, c), "gain must be 1 x cols");
+        let xv = &self.nodes[x.0].value;
+        let gv = &self.nodes[gain.0].value;
+        let mut out = vec![0.0f32; r * c];
+        for i in 0..r {
+            let inv = rms_inv(&xv[i * c..(i + 1) * c], eps);
+            for j in 0..c {
+                out[i * c + j] = xv[i * c + j] * inv * gv[j];
+            }
+        }
+        self.push(
+            r,
+            c,
+            out,
+            Op::RmsNorm {
+                x: x.0,
+                gain: gain.0,
+                eps,
+            },
+        )
+    }
+
+    /// Single-head causal self-attention over `q`, `k`, `v`, each `T×d`.
+    /// Position `i` attends only to positions `0..=i`.
+    pub fn causal_attention(&mut self, q: Var, k: Var, v: Var) -> Var {
+        let (t, d) = self.shape(q);
+        assert_eq!(self.shape(k), (t, d), "k must match q");
+        assert_eq!(self.shape(v), (t, d), "v must match q");
+        let probs = causal_probs(&self.nodes[q.0].value, &self.nodes[k.0].value, t, d);
+        let vv = &self.nodes[v.0].value;
+        let mut out = vec![0.0f32; t * d];
+        for i in 0..t {
+            for j in 0..=i {
+                let p = probs[i * t + j];
+                for c in 0..d {
+                    out[i * d + c] += p * vv[j * d + c];
+                }
+            }
+        }
+        self.push(
+            t,
+            d,
+            out,
+            Op::CausalAttention {
+                q: q.0,
+                k: k.0,
+                v: v.0,
+            },
+        )
+    }
+
     /// Backpropagates from a 1×1 `loss` and returns gradients for every node that affects it.
     pub fn backward(&self, loss: Var) -> Grads {
         assert_eq!(self.shape(loss), (1, 1), "backward needs a scalar loss");
@@ -350,6 +416,77 @@ impl Tape {
                     let da = vec![out_grad[0]; r * c];
                     accumulate(&mut grads, *a, &da);
                 }
+                Op::RmsNorm { x, gain, eps } => {
+                    let (r, c) = (node.rows, node.cols);
+                    let xv = &self.nodes[*x].value;
+                    let gv = &self.nodes[*gain].value;
+                    let mut dx = vec![0.0f32; r * c];
+                    let mut dg = vec![0.0f32; c];
+                    for i in 0..r {
+                        let row = &xv[i * c..(i + 1) * c];
+                        let dy = &out_grad[i * c..(i + 1) * c];
+                        let inv = rms_inv(row, *eps);
+                        // y_j = x_j · inv · g_j, with inv = (mean(x²) + eps)^(-1/2).
+                        // d inv / d x_k = -inv³ · x_k / c, so the inv term contributes
+                        // -inv³ / c · x_j · Σ_k dy_k g_k x_k.
+                        let dot: f32 = (0..c).map(|k| dy[k] * gv[k] * row[k]).sum();
+                        let coef = inv * inv * inv / c as f32 * dot;
+                        for j in 0..c {
+                            dx[i * c + j] = dy[j] * gv[j] * inv - row[j] * coef;
+                            dg[j] += dy[j] * row[j] * inv;
+                        }
+                    }
+                    accumulate(&mut grads, *x, &dx);
+                    accumulate(&mut grads, *gain, &dg);
+                }
+                Op::CausalAttention { q, k, v } => {
+                    let (t, d) = (node.rows, node.cols);
+                    let qv = &self.nodes[*q].value;
+                    let kv = &self.nodes[*k].value;
+                    let vv = &self.nodes[*v].value;
+                    let probs = causal_probs(qv, kv, t, d);
+                    let scale = 1.0 / libm::sqrtf(d as f32);
+                    let dout = &out_grad;
+
+                    // dV = Pᵀ dO.
+                    let mut dv = vec![0.0f32; t * d];
+                    // dP_ij = dO_i · v_j, only for j ≤ i.
+                    let mut dp = vec![0.0f32; t * t];
+                    for i in 0..t {
+                        for j in 0..=i {
+                            let p = probs[i * t + j];
+                            let mut acc = 0.0f32;
+                            for c in 0..d {
+                                dv[j * d + c] += p * dout[i * d + c];
+                                acc += dout[i * d + c] * vv[j * d + c];
+                            }
+                            dp[i * t + j] = acc;
+                        }
+                    }
+                    // Softmax backward per row: dS_ij = P_ij (dP_ij - Σ_k dP_ik P_ik).
+                    let mut ds = vec![0.0f32; t * t];
+                    for i in 0..t {
+                        let dot: f32 = (0..=i).map(|j| dp[i * t + j] * probs[i * t + j]).sum();
+                        for j in 0..=i {
+                            ds[i * t + j] = probs[i * t + j] * (dp[i * t + j] - dot);
+                        }
+                    }
+                    // S = q kᵀ · scale, so dQ = dS · k · scale and dK = dSᵀ · q · scale.
+                    let mut dq = vec![0.0f32; t * d];
+                    let mut dk = vec![0.0f32; t * d];
+                    for i in 0..t {
+                        for j in 0..=i {
+                            let g = ds[i * t + j] * scale;
+                            for c in 0..d {
+                                dq[i * d + c] += g * kv[j * d + c];
+                                dk[j * d + c] += g * qv[i * d + c];
+                            }
+                        }
+                    }
+                    accumulate(&mut grads, *q, &dq);
+                    accumulate(&mut grads, *k, &dk);
+                    accumulate(&mut grads, *v, &dv);
+                }
             }
         }
         Grads { grads }
@@ -368,6 +505,37 @@ pub fn gelu_grad(x: f32) -> f32 {
     let u = C * (x + 0.044_715 * x * x * x);
     let t = libm::tanhf(u);
     0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * C * (1.0 + 3.0 * 0.044_715 * x * x)
+}
+
+/// `(mean(x²) + eps)^(-1/2)` for one row.
+fn rms_inv(row: &[f32], eps: f32) -> f32 {
+    let mean_sq: f32 = row.iter().map(|x| x * x).sum::<f32>() / row.len() as f32;
+    1.0 / libm::sqrtf(mean_sq + eps)
+}
+
+/// Causal attention probabilities, a `T×T` matrix that is zero above the diagonal.
+fn causal_probs(q: &[f32], k: &[f32], t: usize, d: usize) -> Vec<f32> {
+    let scale = 1.0 / libm::sqrtf(d as f32);
+    let mut probs = vec![0.0f32; t * t];
+    for i in 0..t {
+        let mut max = f32::NEG_INFINITY;
+        let mut scores = vec![0.0f32; i + 1];
+        for (j, score) in scores.iter_mut().enumerate() {
+            let dot: f32 = (0..d).map(|c| q[i * d + c] * k[j * d + c]).sum();
+            *score = dot * scale;
+            max = max.max(*score);
+        }
+        let mut sum = 0.0f32;
+        for (j, score) in scores.iter().enumerate() {
+            let e = libm::expf(score - max);
+            probs[i * t + j] = e;
+            sum += e;
+        }
+        for j in 0..=i {
+            probs[i * t + j] /= sum;
+        }
+    }
+    probs
 }
 
 fn zip(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
@@ -402,11 +570,8 @@ mod tests {
             .collect()
     }
 
-    /// Builds the loss from leaves in order, returning the loss and the leaves.
-    type Build = dyn Fn(&mut Tape, &[Var]) -> Var;
-
     /// Compares the analytic gradient of every input entry with central differences.
-    fn check(inputs: &[(usize, usize, Vec<f32>)], build: &Build) {
+    fn check(inputs: &[(usize, usize, Vec<f32>)], build: &dyn Fn(&mut Tape, &[Var]) -> Var) {
         let eval = |data: &[(usize, usize, Vec<f32>)]| -> f32 {
             let mut tape = Tape::new();
             let leaves: Vec<Var> = data
@@ -582,6 +747,79 @@ mod tests {
         let mut t = Tape::new();
         let x = t.leaf(2, 2, vec![0.0; 4]);
         t.backward(x);
+    }
+
+    #[test]
+    fn rms_norm_gradient() {
+        let inputs = [(3, 4, values(12, 22)), (1, 4, values(4, 23))];
+        check(&inputs, &|t, v| {
+            let y = t.rms_norm(v[0], v[1], 1e-5);
+            let w = t.leaf(3, 4, values(12, 24));
+            let p = t.mul(y, w);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn rms_norm_normalizes_rows() {
+        let mut t = Tape::new();
+        let x = t.leaf(2, 4, values(8, 25));
+        let gain = t.leaf(1, 4, vec![1.0; 4]);
+        let y = t.rms_norm(x, gain, 0.0);
+        for row in t.value(y).chunks(4) {
+            let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / 4.0;
+            assert!((ms - 1.0).abs() < 1e-5, "mean square {ms}");
+        }
+    }
+
+    #[test]
+    fn causal_attention_gradient() {
+        let (t, d) = (4, 3);
+        let inputs = [
+            (t, d, values(t * d, 26)),
+            (t, d, values(t * d, 27)),
+            (t, d, values(t * d, 28)),
+        ];
+        check(&inputs, &|tape, v| {
+            let o = tape.causal_attention(v[0], v[1], v[2]);
+            let w = tape.leaf(t, d, values(t * d, 29));
+            let p = tape.mul(o, w);
+            tape.sum(p)
+        });
+    }
+
+    #[test]
+    fn causal_attention_ignores_future_positions() {
+        let (t, d) = (4, 2);
+        let run = |v_data: Vec<f32>| -> Vec<f32> {
+            let mut tape = Tape::new();
+            let q = tape.leaf(t, d, values(t * d, 30));
+            let k = tape.leaf(t, d, values(t * d, 31));
+            let v = tape.leaf(t, d, v_data);
+            let o = tape.causal_attention(q, k, v);
+            tape.value(o).to_vec()
+        };
+        let base_v = values(t * d, 32);
+        let mut changed_v = base_v.clone();
+        changed_v[(t - 1) * d] += 5.0; // only the last position changes
+        let a = run(base_v.clone());
+        let b = run(changed_v);
+        // Positions 0..t-1 cannot see the last one, so they are unchanged.
+        assert_eq!(&a[..(t - 1) * d], &b[..(t - 1) * d]);
+        assert_ne!(&a[(t - 1) * d..], &b[(t - 1) * d..]);
+    }
+
+    #[test]
+    fn causal_attention_first_position_copies_value() {
+        let (t, d) = (3, 2);
+        let mut tape = Tape::new();
+        let q = tape.leaf(t, d, values(t * d, 33));
+        let k = tape.leaf(t, d, values(t * d, 34));
+        let vdata = values(t * d, 35);
+        let v = tape.leaf(t, d, vdata.clone());
+        let o = tape.causal_attention(q, k, v);
+        // Position 0 attends only to itself, so its output is v[0].
+        assert_eq!(&tape.value(o)[..d], &vdata[..d]);
     }
 
     #[test]
