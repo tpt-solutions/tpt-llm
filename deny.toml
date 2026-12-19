@@ -3,9 +3,19 @@
 # copyleft crates are rejected. "MIT OR Apache-2.0" crates pass via the MIT arm.
 # Apache-2.0 is deliberately NOT in `allow`, so Apache-only crates fail.
 
+# Check every optional dependency too, so feature-gated crates stay within policy.
+[graph]
+all-features = true
+
 [advisories]
 version = 2
 yanked = "deny"
+# bincode 1.3.3 is unmaintained (its maintainers consider it complete). It is pulled in
+# only by the optional tpt-crucible-common dependency (feature `crucible`). Remove this
+# ignore once tpt-crucible moves off bincode.
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode via tpt-crucible-common (optional); upstream decision pending" },
+]
 
 [licenses]
 version = 2
@@ -13,6 +23,7 @@ confidence-threshold = 0.9
 allow = [
     "MIT",
     "Zlib", # bytemuck is "Zlib OR Apache-2.0 OR MIT"; the MIT arm is used.
+    "Unicode-3.0", # unicode-ident (via serde_derive/syn) for the crucible IR dependency.
 ]
 # tpt-gpu is "MIT OR Apache-2.0 WITH LLVM-exception": MIT is available.
 # Add audited per-crate exceptions below, with a reason.
