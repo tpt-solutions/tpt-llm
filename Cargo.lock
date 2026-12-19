@@ -312,6 +312,7 @@ dependencies = [
 name = "tpt-llm-token"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "tpt-llm-core",
 ]
 
