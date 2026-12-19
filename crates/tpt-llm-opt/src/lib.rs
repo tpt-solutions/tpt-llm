@@ -5,7 +5,7 @@
 //!   each step rounds once where the formula has one multiply-add;
 //! - epsilon is added after the square root (AdamW) or after the Hessian
 //!   scaling (Sophia), matching the reference papers;
-//! - [`round_bf16`] emulates bfloat16 storage for mixed-precision experiments.
+//! - [`round_bf16`], [`round_f16`] and [`round_e4m3`] emulate reduced-precision storage.
 //!
 //! Formal proofs of the update rules via tpt-telos are not written yet.
 #![no_std]
@@ -29,6 +29,51 @@ pub fn round_bf16(x: f32) -> f32 {
     let lsb = (bits >> 16) & 1;
     let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
     f32::from_bits(rounded)
+}
+
+/// Rounds `x` to a binary float with `mant_bits` explicit mantissa bits and the
+/// given minimum normal exponent, ties to even. Values above `max` become
+/// infinity when `overflow_to_inf` is set, and saturate to `max` otherwise.
+fn round_to_float(
+    x: f32,
+    mant_bits: i32,
+    min_normal_exp: i32,
+    max: f32,
+    overflow_to_inf: bool,
+) -> f32 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let abs = x.abs();
+    // Unbiased exponent from the f32 bit pattern. Subnormal f32 inputs read as -127,
+    // which falls into the subnormal branch below.
+    let exp = ((abs.to_bits() >> 23) & 0xFF) as i32 - 127;
+    // Below the normal range the quantum is fixed at the subnormal step.
+    let quantum_exp = exp.max(min_normal_exp) - mant_bits;
+    let quantum = f32::from_bits(((quantum_exp + 127) as u32) << 23);
+    let rounded = libm::rintf(abs / quantum) * quantum;
+    let magnitude = if rounded > max {
+        if overflow_to_inf {
+            f32::INFINITY
+        } else {
+            max
+        }
+    } else {
+        rounded
+    };
+    magnitude.copysign(x)
+}
+
+/// Rounds `x` to the nearest IEEE 754 half-precision (fp16) value, returned as f32.
+/// Overflow becomes infinity. Subnormals are handled.
+pub fn round_f16(x: f32) -> f32 {
+    round_to_float(x, 10, -14, 65504.0, true)
+}
+
+/// Rounds `x` to the nearest FP8 E4M3 value (the FN variant: no infinities, max 448).
+/// Overflow saturates to +/-448, which is the usual choice for training.
+pub fn round_e4m3(x: f32) -> f32 {
+    round_to_float(x, 3, -6, 448.0, false)
 }
 
 /// AdamW: Adam with decoupled weight decay (Loshchilov & Hutter, 2019).
@@ -419,6 +464,35 @@ mod tests {
             "before {before}, after {}",
             loss(&w)
         );
+    }
+
+    #[test]
+    fn fp16_rounding() {
+        assert_eq!(round_f16(1.0), 1.0);
+        assert_eq!(round_f16(65504.0), 65504.0);
+        assert_eq!(round_f16(65520.0), f32::INFINITY);
+        assert_eq!(round_f16(-1e9), f32::NEG_INFINITY);
+        // fp16 spacing at 1.0 is 2^-10; 1 + 2^-11 is an exact tie that rounds to even (1.0).
+        assert_eq!(round_f16(1.0 + 0.000_488_281_25), 1.0);
+        // Smallest subnormal is 2^-24; anything below half of it flushes to zero.
+        let min_sub = f32::from_bits(0x3380_0000); // 2^-24
+        assert_eq!(round_f16(min_sub), min_sub);
+        // 2^-25 is a tie between 0 and 2^-24; ties to even gives 0.
+        assert_eq!(round_f16(f32::from_bits(0x3300_0000)), 0.0);
+        assert_eq!(round_f16(1e-8), 0.0);
+        assert!(round_f16(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn e4m3_rounding() {
+        assert_eq!(round_e4m3(448.0), 448.0);
+        assert_eq!(round_e4m3(1000.0), 448.0);
+        assert_eq!(round_e4m3(-1000.0), -448.0);
+        // E4M3 spacing at 1.0 is 2^-3; 1 + 2^-4 is a tie that rounds to even (1.0).
+        assert_eq!(round_e4m3(1.0625), 1.0);
+        assert_eq!(round_e4m3(1.1), 1.125);
+        // Subnormal step is 2^-9.
+        assert_eq!(round_e4m3(0.002), 0.001_953_125);
     }
 
     #[test]
