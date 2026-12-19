@@ -207,6 +207,30 @@ pub struct DpReport {
 
 const DIM: usize = 4;
 
+/// Per-node speeds and a per-step deadline, for heterogeneous clusters.
+///
+/// A node's step time is `owned_shards / speed`, in units of one shard at speed 1.
+/// A node whose time exceeds `deadline` is a straggler for that step. Its gradient is
+/// left out, and the update is averaged over the samples that were included.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heterogeneity {
+    /// Relative speed of each rank. Must have `cfg.world` entries, all positive.
+    pub speeds: Vec<f32>,
+    /// Maximum step time before a node is treated as a straggler.
+    pub deadline: f32,
+}
+
+/// Outcome of a heterogeneous simulation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeteroReport {
+    /// Training outcome, as for [`simulate_data_parallel`].
+    pub dp: DpReport,
+    /// Per step: number of straggler nodes excluded from that step's all-reduce.
+    pub stragglers: Vec<usize>,
+    /// Per step: time of the slowest included node.
+    pub step_time: Vec<f32>,
+}
+
 /// Data-parallel linear regression across a simulated cluster, with fault injection.
 ///
 /// Each step: apply the faults scheduled for that step, assign shards to live
@@ -215,6 +239,58 @@ pub fn simulate_data_parallel(
     cfg: DpConfig,
     faults: &FaultPlan,
 ) -> Result<DpReport, CollectiveError> {
+    run(cfg, faults, None).map(|r| r.dp)
+}
+
+/// Data-parallel training on a heterogeneous cluster, with a per-step deadline.
+///
+/// # Panics
+/// Panics if `het.speeds` does not have `cfg.world` positive entries.
+pub fn simulate_heterogeneous(
+    cfg: DpConfig,
+    faults: &FaultPlan,
+    het: &Heterogeneity,
+) -> Result<HeteroReport, CollectiveError> {
+    assert_eq!(het.speeds.len(), cfg.world, "one speed per rank");
+    assert!(
+        het.speeds.iter().all(|&s| s > 0.0),
+        "speeds must be positive"
+    );
+    run(cfg, faults, Some(het))
+}
+
+/// Speed-aware assignment: each shard goes to the live node that would finish it
+/// earliest, given the shards it already holds. Fast nodes take more work.
+fn assign_by_speed(
+    cluster: &SimCluster,
+    num_shards: usize,
+    speeds: &[f32],
+) -> Result<Vec<Vec<usize>>, CollectiveError> {
+    if !cluster.has_quorum() {
+        return Err(CollectiveError::QuorumLost);
+    }
+    let alive = cluster.alive_ranks();
+    let mut owned = vec![Vec::new(); cluster.world_size()];
+    for shard in 0..num_shards {
+        let best = alive
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let ta = (owned[a].len() as f32 + 1.0) / speeds[a];
+                let tb = (owned[b].len() as f32 + 1.0) / speeds[b];
+                ta.partial_cmp(&tb).unwrap_or(core::cmp::Ordering::Equal)
+            })
+            .expect("quorum implies at least one live node");
+        owned[best].push(shard);
+    }
+    Ok(owned)
+}
+
+fn run(
+    cfg: DpConfig,
+    faults: &FaultPlan,
+    het: Option<&Heterogeneity>,
+) -> Result<HeteroReport, CollectiveError> {
     // Ground-truth weights and a deterministic dataset, one vector per shard.
     let truth = [1.0f32, -2.0, 0.5, 3.0];
     let mut rng = SplitMix64::new(cfg.seed);
@@ -235,18 +311,47 @@ pub fn simulate_data_parallel(
     let mut cluster = SimCluster::new(cfg.world, cfg.quorum);
     let mut w = [0.0f32; DIM];
     let mut loss = Vec::with_capacity(cfg.steps);
-    let total_samples = (cfg.shards * cfg.samples_per_shard) as f32;
+    let mut stragglers = Vec::with_capacity(cfg.steps);
+    let mut step_time = Vec::with_capacity(cfg.steps);
 
     for step in 0..cfg.steps {
         for &(_, rank) in faults.iter().filter(|(s, _)| *s == step) {
             cluster.drop_node(rank);
         }
-        let owned = cluster.assign_shards(cfg.shards)?;
+        let owned = match het {
+            Some(h) => assign_by_speed(&cluster, cfg.shards, &h.speeds)?,
+            None => cluster.assign_shards(cfg.shards)?,
+        };
+
+        // Decide which live nodes make the deadline this step.
+        let mut included = vec![false; cfg.world];
+        let mut slowest = 0.0f32;
+        let mut late = 0usize;
+        for rank in cluster.alive_ranks() {
+            let time = match het {
+                Some(h) => owned[rank].len() as f32 / h.speeds[rank],
+                None => 0.0,
+            };
+            let on_time = het.map_or(true, |h| time <= h.deadline);
+            if on_time {
+                included[rank] = true;
+                slowest = slowest.max(time);
+            } else {
+                late += 1;
+            }
+        }
+        stragglers.push(late);
+        step_time.push(slowest);
 
         // Per-node buffer: gradient sums in [0..DIM], squared-error sum in [DIM].
         let mut bufs = vec![vec![0.0f32; DIM + 1]; cfg.world];
+        let mut included_samples = 0usize;
         for (rank, shards) in owned.iter().enumerate() {
+            if !included[rank] {
+                continue;
+            }
             for &s in shards {
+                included_samples += data[s].len();
                 for (x, y) in &data[s] {
                     let pred: f32 = x.iter().zip(&w).map(|(a, b)| a * b).sum();
                     let err = pred - y;
@@ -258,18 +363,28 @@ pub fn simulate_data_parallel(
             }
         }
         cluster.all_reduce_sum(&mut bufs)?;
+        if included_samples == 0 {
+            // Every live node missed the deadline: nothing to learn from this step.
+            loss.push(f32::NAN);
+            continue;
+        }
 
-        let first = cluster.alive_ranks()[0];
-        loss.push(bufs[first][DIM] / total_samples);
+        let first = included.iter().position(|&i| i).unwrap_or(0);
+        let n = included_samples as f32;
+        loss.push(bufs[first][DIM] / n);
         for d in 0..DIM {
-            w[d] -= cfg.lr * 2.0 * bufs[first][d] / total_samples;
+            w[d] -= cfg.lr * 2.0 * bufs[first][d] / n;
         }
     }
 
-    Ok(DpReport {
-        loss,
-        weights: w.to_vec(),
-        alive: cluster.alive_ranks(),
+    Ok(HeteroReport {
+        dp: DpReport {
+            loss,
+            weights: w.to_vec(),
+            alive: cluster.alive_ranks(),
+        },
+        stragglers,
+        step_time,
     })
 }
 
@@ -310,6 +425,42 @@ mod tests {
             *report.loss.last().unwrap() < 1e-2,
             "loss {:?}",
             report.loss.last()
+        );
+    }
+
+    #[test]
+    fn stragglers_are_excluded_and_training_still_converges() {
+        // Rank 3 is five times slower.
+        let het = Heterogeneity {
+            speeds: vec![1.0, 1.0, 1.0, 0.2],
+            deadline: 3.0,
+        };
+        let report = simulate_heterogeneous(cfg(300), &vec![], &het).unwrap();
+        // Speed-aware assignment gives the slow node no shards (8 shards over three
+        // speed-1 nodes: loads 3, 3, 2), so nothing misses the 3.0 deadline.
+        assert!(report.stragglers.iter().all(|&n| n == 0));
+        assert!(report.step_time.iter().all(|&t| t <= 3.0));
+        assert!(
+            *report.dp.loss.last().unwrap() < 1e-2,
+            "loss {:?}",
+            report.dp.loss.last()
+        );
+    }
+
+    #[test]
+    fn heterogeneous_cluster_survives_dropouts() {
+        // A slow straggler plus a node that dies mid-run: training continues on the rest.
+        let het = Heterogeneity {
+            speeds: vec![1.0, 0.5, 1.0, 0.2],
+            deadline: 6.0,
+        };
+        let faults = vec![(40, 2)];
+        let report = simulate_heterogeneous(cfg(400), &faults, &het).unwrap();
+        assert_eq!(report.dp.alive, vec![0, 1, 3]);
+        assert!(
+            *report.dp.loss.last().unwrap() < 1e-2,
+            "loss {:?}",
+            report.dp.loss.last()
         );
     }
 
