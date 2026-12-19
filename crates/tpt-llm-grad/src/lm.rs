@@ -306,6 +306,34 @@ impl TinyLm {
         self.train_step_with_tape(opt, ids, targets, &mut tape)
     }
 
+    /// One optimiser step on a batch of sequences. The gradient is the mean over the
+    /// sequences, and the loss returned is their mean loss before the step.
+    pub fn train_step_batch<O: Optimizer<[f32]>>(
+        &mut self,
+        opt: &mut O,
+        batch: &[(&[usize], &[usize])],
+        tape: &mut Tape,
+    ) -> f32 {
+        assert!(!batch.is_empty(), "batch must not be empty");
+        let n = self.params.len();
+        let mut total = vec![0.0f32; n];
+        let mut scratch = vec![0.0f32; n];
+        let mut loss = 0.0f32;
+        for (ids, targets) in batch {
+            tape.clear();
+            loss += self.grad_with_tape(tape, ids, targets, &mut scratch);
+            for (t, g) in total.iter_mut().zip(&scratch) {
+                *t += g;
+            }
+        }
+        let scale = 1.0 / batch.len() as f32;
+        for t in total.iter_mut() {
+            *t *= scale;
+        }
+        opt.step(&mut self.params, &total);
+        loss * scale
+    }
+
     /// As [`TinyLm::train_step`], recording on a caller's tape (cleared first).
     pub fn train_step_with_tape<O: Optimizer<[f32]>>(
         &mut self,
@@ -442,5 +470,39 @@ mod tests {
         let expected = 3 * 4 + block + 4 * 3 + 3;
         assert_eq!(block, 130);
         assert_eq!(TinyLm::new(c, 1).num_params(), expected);
+    }
+
+    #[test]
+    fn batch_gradient_is_the_mean_of_sequence_gradients() {
+        let model = TinyLm::new(config(Arch::Rwkv, 1), 4);
+        let a_ids = [0usize, 1, 2];
+        let a_tgt = [1usize, 2, 0];
+        let b_ids = [2usize, 2, 1, 0];
+        let b_tgt = [2usize, 1, 0, 1];
+        let n = model.num_params();
+        let mut ga = vec![0.0f32; n];
+        let mut gb = vec![0.0f32; n];
+        let la = model.loss_and_grad(&a_ids, &a_tgt, &mut ga);
+        let lb = model.loss_and_grad(&b_ids, &b_tgt, &mut gb);
+
+        // One batched step with SGD-like AdamW at lr 0 would not move the parameters, so
+        // compare the update direction: the step with batch [a, b] must equal the step
+        // computed from the mean gradient.
+        let mut batched = model.clone();
+        let mut mean_model = model.clone();
+        let mut tape = Tape::new();
+        let mut opt_a = AdamW::new(0.01, 0.0);
+        let mut opt_b = AdamW::new(0.01, 0.0);
+        let loss = batched.train_step_batch(
+            &mut opt_a,
+            &[(&a_ids[..], &a_tgt[..]), (&b_ids[..], &b_tgt[..])],
+            &mut tape,
+        );
+        let mean: Vec<f32> = ga.iter().zip(&gb).map(|(x, y)| (x + y) / 2.0).collect();
+        opt_b.step(mean_model.params_mut(), &mean);
+        for (x, y) in batched.params().iter().zip(mean_model.params()) {
+            assert!((x - y).abs() < 1e-7, "{x} vs {y}");
+        }
+        assert!((loss - (la + lb) / 2.0).abs() < 1e-5);
     }
 }

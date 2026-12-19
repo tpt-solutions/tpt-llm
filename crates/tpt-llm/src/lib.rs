@@ -6,7 +6,7 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--gpu] [--lr X] [--seed S]`:
+//! - `train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--batch B] [--gpu] [--lr X] [--seed S]`:
 //!   train with AdamW. `mlp` (default) is `BigramMlp`; `transformer` is `TinyLm`, one attention block on the autodiff tape.
 
 use std::error::Error;
@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--gpu] [--lr X] [--seed S]";
+  tpt-llm train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--val-frac F] [--batch B] [--gpu] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -262,6 +262,7 @@ fn train(args: &[String]) -> CliResult {
             "--layers",
             "--state",
             "--val-frac",
+            "--batch",
         ],
         &["--gpu"],
     ) {
@@ -363,9 +364,10 @@ fn train_lm(path: &str, kv: &[(&str, &str)], use_gpu: bool) -> CliResult {
             value(kv, "--lr", 0.01f32)?,
             value(kv, "--seed", 1u32)?,
             parse_val_frac(kv)?,
+            value(kv, "--batch", 1usize)?,
         ))
     })();
-    let (steps, dim, hidden, heads, ctx, layers, state, lr, seed, val_frac) = match parsed {
+    let (steps, dim, hidden, heads, ctx, layers, state, lr, seed, val_frac, batch) = match parsed {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
@@ -377,6 +379,9 @@ fn train_lm(path: &str, kv: &[(&str, &str)], use_gpu: bool) -> CliResult {
     }
     if arch == tpt_llm_grad::lm::Arch::Mamba && state == 0 {
         return usage_error("--state must be at least 1");
+    }
+    if batch == 0 {
+        return usage_error("--batch must be at least 1");
     }
     let backend = match make_backend(use_gpu) {
         Ok(b) => b,
@@ -423,7 +428,7 @@ fn train_lm(path: &str, kv: &[(&str, &str)], use_gpu: bool) -> CliResult {
         None => tpt_llm_grad::Tape::new(),
     };
     let mut report = format!(
-        "training {arch:?} on {} sequences, {} validation sequences, vocab {vocab}, {} parameters, matmul on {backend_name}\n",
+        "training {arch:?} on {} sequences, {} validation sequences, batch {batch}, vocab {vocab}, {} parameters, matmul on {backend_name}\n",
         train_seqs.len(),
         val_seqs.len(),
         model.num_params()
@@ -434,10 +439,14 @@ fn train_lm(path: &str, kv: &[(&str, &str)], use_gpu: bool) -> CliResult {
     let mut last = f32::NAN;
     let mut val = None;
     for step in 0..steps {
-        let seq = &train_seqs[step % train_seqs.len()];
-        let ids = &seq[..seq.len() - 1];
-        let targets = &seq[1..];
-        last = model.train_step_with_tape(&mut opt, ids, targets, &mut tape);
+        // Each optimiser step averages the gradient over `batch` consecutive sequences.
+        let pairs: Vec<(&[usize], &[usize])> = (0..batch)
+            .map(|j| {
+                let seq = &train_seqs[(step * batch + j) % train_seqs.len()];
+                (&seq[..seq.len() - 1], &seq[1..])
+            })
+            .collect();
+        last = model.train_step_batch(&mut opt, &pairs, &mut tape);
         if step == 0 {
             first = last;
         }

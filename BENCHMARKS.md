@@ -48,3 +48,15 @@ to four decimals. The timing covers shard reading and model setup as well as mat
 CPU, release build, 1000 steps: 3.5 s wall. Validation loss 6.29 at step 0, 4.53 at step
 999 (perplexity 93; uniform guess perplexity 512). Training loss is noisy because each
 step uses one document.
+
+Batching (`--batch B`, mean gradient over B sequences per step), same corpus and settings:
+
+| run | optimiser steps | sequence visits | val loss at end |
+|---|---|---|---|
+| batch 1 | 1000 | 1000 | 4.53 |
+| batch 8 | 1000 | 8000 | 8.76 (overfits: train loss 0.70) |
+| batch 8 | 125 | 1000 | 5.11 |
+
+At equal sequence visits, batching is worse on validation: it takes 8x fewer updates at the same
+learning rate. The benefit is a smoother loss curve, not better sample efficiency. The default
+stays `--batch 1`.

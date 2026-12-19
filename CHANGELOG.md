@@ -31,3 +31,4 @@
 - tpt-llm-grad: RWKV-4 block on the tape (token shift, time and channel mix), matching the model crate to 1e-4; sigmoid and ReLU ops.
 - tpt-llm-grad: `TinyLm` takes an architecture (transformer, Mamba or RWKV); CLI `train --arch mamba|rwkv` as well as transformer, with `--state` for Mamba.
 - tpt-llm-grad: `TinyLm` stacks transformer blocks (`layers` config, CLI `--layers`); diagonal selective state-space scan (Mamba's recurrence) with backpropagation through time, checked by finite differences.
+- tpt-llm-grad: `TinyLm::train_step_batch` averages the gradient over several sequences per step; CLI `train --batch B` for the transformer, Mamba and RWKV paths (default 1).
