@@ -14,4 +14,6 @@
 - tpt-llm-opt: fp16 and FP8 E4M3 rounding functions.
 - tpt-llm-token: Unigram hard-EM training with pruning.
 - Examples: throughput benchmarks for tokenizers and the data pipeline (`cargo run --release --example bench`).
+- tpt-llm-model: Mamba, RWKV-4 and hybrid attention+Mamba blocks (CPU reference, streaming step API).
+- tpt-llm-gpu: GEMM on CUDA through tpt-gpu-primitives (feature `cuda`); needs the upstream fixes in patches/tpt-gpu-cuda-fixes.patch.
 - tpt-llm-model: optional `crucible` feature lowers a transformer block to a TPT-IR graph.

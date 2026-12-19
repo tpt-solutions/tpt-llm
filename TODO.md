@@ -58,8 +58,8 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA, bf16, fp16 and FP8 E4M3 rounding functions done. They are not yet applied inside the optimizer updates.
 - [ ] tpt-telos proofs: update rules match paper specs — not started.
 - [x] `tpt-llm-model`: Transformer block with compile-time shape checks — Linear, RMSNorm, causal attention, GELU MLP, pre-norm block. Mamba/RWKV/hybrid not done.
-- [ ] `tpt-llm-model`: Mamba, RWKV, Hybrid
-- [ ] Graph lowering to tpt-gpu backend — not started. Target: tpt-gpu-primitives needs a GPU runtime (GpuBuffer, device), which is not available in this environment, so it is not wired. tpt-gpu (github.com/tpt-solutions/tpt-gpu) is MIT OR Apache-2.0 WITH LLVM-exception; a git dependency needs an allow-git entry in deny.toml.
+- [x] `tpt-llm-model`: Mamba, RWKV, Hybrid — CPU reference: `MambaBlock` (selective scan, sequential not parallel), `RwkvBlock` (RWKV-4 time/channel mix with the stable WKV recurrence, checked against a naive sum), `HybridBlock` (attention then Mamba). Streaming `step` API; forward equals stepwise decoding in tests. Simplifications are documented in `ssm.rs` and `rwkv.rs`.
+- [ ] Graph lowering to tpt-gpu backend — matmul only so far: `tpt-llm-gpu::GpuMatmul` runs GEMM on the RTX 3050 through tpt-gpu-primitives (CUDA loaded at runtime). Verified against the CPU result (max error 4e-7) using a local copy of tpt-gpu with `patches/tpt-gpu-cuda-fixes.patch` applied. Upstream tpt-gpu at 849117b does not compile the `cuda` feature and its gemm passes host pointers to cuBLAS; those fixes are not merged upstream. Full graph lowering (attention, norms, MLP) to tpt-gpu is not started.
 - [x] Graph lowering to tpt-crucible backend — `tpt-llm-model` feature `crucible` lowers a TransformerBlock to a TPT-IR graph (tpt-crucible-common, git dep), validated and round-tripped. The backend that executes the graph is in tpt-crucible and not tested here.
 - [ ] Milestone: train 125M model on one node with verified optimizer steps
 
