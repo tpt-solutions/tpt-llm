@@ -22,6 +22,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod lm;
+
 /// Handle to a value recorded on a [`Tape`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Var(usize);
@@ -58,6 +60,21 @@ enum Op {
         q: usize,
         k: usize,
         v: usize,
+    },
+    /// Rows of `table [V×D]` selected by `ids`, giving `len(ids)×D`.
+    Gather {
+        table: usize,
+        ids: Vec<usize>,
+    },
+    /// Columns `start..start+width` of `x`.
+    SliceCols {
+        x: usize,
+        start: usize,
+        width: usize,
+    },
+    /// Parts concatenated along columns; all parts have the same row count.
+    ConcatCols {
+        parts: Vec<usize>,
     },
 }
 
@@ -278,6 +295,95 @@ impl Tape {
         )
     }
 
+    /// Embedding lookup: row `ids[i]` of `table` becomes row `i` of the result.
+    pub fn gather(&mut self, table: Var, ids: &[usize]) -> Var {
+        let (v, d) = self.shape(table);
+        assert!(ids.iter().all(|&i| i < v), "token id out of range");
+        let tv = &self.nodes[table.0].value;
+        let mut out = Vec::with_capacity(ids.len() * d);
+        for &id in ids {
+            out.extend_from_slice(&tv[id * d..(id + 1) * d]);
+        }
+        self.push(
+            ids.len(),
+            d,
+            out,
+            Op::Gather {
+                table: table.0,
+                ids: ids.to_vec(),
+            },
+        )
+    }
+
+    /// Columns `start..start + width` of `x`.
+    pub fn slice_cols(&mut self, x: Var, start: usize, width: usize) -> Var {
+        let (r, c) = self.shape(x);
+        assert!(start + width <= c, "slice out of range");
+        let xv = &self.nodes[x.0].value;
+        let mut out = Vec::with_capacity(r * width);
+        for i in 0..r {
+            out.extend_from_slice(&xv[i * c + start..i * c + start + width]);
+        }
+        self.push(
+            r,
+            width,
+            out,
+            Op::SliceCols {
+                x: x.0,
+                start,
+                width,
+            },
+        )
+    }
+
+    /// Concatenates matrices with the same row count along columns.
+    pub fn concat_cols(&mut self, parts: &[Var]) -> Var {
+        assert!(!parts.is_empty(), "concat needs at least one part");
+        let r = self.shape(parts[0]).0;
+        assert!(
+            parts.iter().all(|&p| self.shape(p).0 == r),
+            "concat parts must have equal rows"
+        );
+        let total: usize = parts.iter().map(|&p| self.shape(p).1).sum();
+        let mut out = vec![0.0f32; r * total];
+        let mut offset = 0;
+        for &p in parts {
+            let (_, w) = self.shape(p);
+            let pv = &self.nodes[p.0].value;
+            for i in 0..r {
+                out[i * total + offset..i * total + offset + w]
+                    .copy_from_slice(&pv[i * w..(i + 1) * w]);
+            }
+            offset += w;
+        }
+        self.push(
+            r,
+            total,
+            out,
+            Op::ConcatCols {
+                parts: parts.iter().map(|p| p.0).collect(),
+            },
+        )
+    }
+
+    /// Multi-head causal attention: `q`, `k`, `v` are `T×D` and split into `heads`
+    /// equal column blocks. Each head runs [`Tape::causal_attention`]; the results are
+    /// concatenated back to `T×D`.
+    pub fn multi_head_attention(&mut self, q: Var, k: Var, v: Var, heads: usize) -> Var {
+        let (_, d) = self.shape(q);
+        assert!(heads > 0 && d % heads == 0, "dim must divide into heads");
+        let hd = d / heads;
+        let outs: Vec<Var> = (0..heads)
+            .map(|h| {
+                let qh = self.slice_cols(q, h * hd, hd);
+                let kh = self.slice_cols(k, h * hd, hd);
+                let vh = self.slice_cols(v, h * hd, hd);
+                self.causal_attention(qh, kh, vh)
+            })
+            .collect();
+        self.concat_cols(&outs)
+    }
+
     /// Single-head causal self-attention over `q`, `k`, `v`, each `T×d`.
     /// Position `i` attends only to positions `0..=i`.
     pub fn causal_attention(&mut self, q: Var, k: Var, v: Var) -> Var {
@@ -439,6 +545,42 @@ impl Tape {
                     accumulate(&mut grads, *x, &dx);
                     accumulate(&mut grads, *gain, &dg);
                 }
+                Op::Gather { table, ids } => {
+                    let (vocab, d) = (self.nodes[*table].rows, self.nodes[*table].cols);
+                    let mut dt = vec![0.0f32; vocab * d];
+                    for (i, &id) in ids.iter().enumerate() {
+                        for j in 0..d {
+                            dt[id * d + j] += out_grad[i * d + j];
+                        }
+                    }
+                    accumulate(&mut grads, *table, &dt);
+                }
+                Op::SliceCols { x, start, width } => {
+                    let (r, c) = (self.nodes[*x].rows, self.nodes[*x].cols);
+                    let mut dx = vec![0.0f32; r * c];
+                    for i in 0..r {
+                        for j in 0..*width {
+                            dx[i * c + start + j] += out_grad[i * width + j];
+                        }
+                    }
+                    accumulate(&mut grads, *x, &dx);
+                }
+                Op::ConcatCols { parts } => {
+                    let total = node.cols;
+                    let r = node.rows;
+                    let mut offset = 0;
+                    for &p in parts {
+                        let w = self.nodes[p].cols;
+                        let mut dp = vec![0.0f32; r * w];
+                        for i in 0..r {
+                            dp[i * w..(i + 1) * w].copy_from_slice(
+                                &out_grad[i * total + offset..i * total + offset + w],
+                            );
+                        }
+                        accumulate(&mut grads, p, &dp);
+                        offset += w;
+                    }
+                }
                 Op::CausalAttention { q, k, v } => {
                     let (t, d) = (node.rows, node.cols);
                     let qv = &self.nodes[*q].value;
@@ -551,6 +693,54 @@ fn accumulate(grads: &mut [Option<Vec<f32>>], idx: usize, g: &[f32]) {
         }
         slot @ None => *slot = Some(g.to_vec()),
     }
+}
+
+/// Learned parameters of one pre-norm transformer block, as tape handles.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockVars {
+    /// RMSNorm gain before attention, `1×D`.
+    pub ln1: Var,
+    /// Query projection, `D×D`.
+    pub wq: Var,
+    /// Key projection, `D×D`.
+    pub wk: Var,
+    /// Value projection, `D×D`.
+    pub wv: Var,
+    /// Output projection, `D×D`.
+    pub wo: Var,
+    /// RMSNorm gain before the MLP, `1×D`.
+    pub ln2: Var,
+    /// MLP up projection, `D×H`.
+    pub w1: Var,
+    /// MLP up bias, `1×H`.
+    pub b1: Var,
+    /// MLP down projection, `H×D`.
+    pub w2: Var,
+    /// MLP down bias, `1×D`.
+    pub b2: Var,
+}
+
+/// RMSNorm epsilon used by [`transformer_block`].
+pub const NORM_EPS: f32 = 1e-5;
+
+/// One pre-norm transformer block: `x + Attn(Norm(x))`, then `+ MLP(Norm(·))`.
+/// `x` is `T×D`; `heads` must divide `D`.
+pub fn transformer_block(tape: &mut Tape, x: Var, p: &BlockVars, heads: usize) -> Var {
+    let h = tape.rms_norm(x, p.ln1, NORM_EPS);
+    let q = tape.matmul(h, p.wq);
+    let k = tape.matmul(h, p.wk);
+    let v = tape.matmul(h, p.wv);
+    let attn = tape.multi_head_attention(q, k, v, heads);
+    let attn = tape.matmul(attn, p.wo);
+    let x2 = tape.add(x, attn);
+
+    let h2 = tape.rms_norm(x2, p.ln2, NORM_EPS);
+    let m = tape.matmul(h2, p.w1);
+    let m = tape.add_bias(m, p.b1);
+    let m = tape.gelu(m);
+    let m = tape.matmul(m, p.w2);
+    let m = tape.add_bias(m, p.b2);
+    tape.add(x2, m)
 }
 
 #[cfg(test)]
@@ -853,5 +1043,117 @@ mod tests {
         }
         let (end, _, _, _) = loss_at(&w1, &w2);
         assert!(end < start * 0.5, "loss {start} -> {end}");
+    }
+
+    #[test]
+    fn gather_gradient_accumulates_repeated_ids() {
+        let inputs = [(4, 3, values(12, 36))];
+        check(&inputs, &|t, v| {
+            let g = t.gather(v[0], &[1, 3, 1]);
+            let w = t.leaf(3, 3, values(9, 37));
+            let p = t.mul(g, w);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn gather_returns_selected_rows() {
+        let mut t = Tape::new();
+        let table = t.leaf(3, 2, vec![0.0, 1.0, 10.0, 11.0, 20.0, 21.0]);
+        let g = t.gather(table, &[2, 0]);
+        assert_eq!(t.value(g), &[20.0, 21.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn slice_and_concat_gradient() {
+        let inputs = [(2, 6, values(12, 38))];
+        check(&inputs, &|t, v| {
+            let a = t.slice_cols(v[0], 4, 2);
+            let b = t.slice_cols(v[0], 0, 2);
+            let c = t.concat_cols(&[a, b]);
+            let w = t.leaf(2, 4, values(8, 39));
+            let p = t.mul(c, w);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn multi_head_attention_gradient() {
+        let (t_len, d, heads) = (3, 4, 2);
+        let inputs = [
+            (t_len, d, values(t_len * d, 40)),
+            (t_len, d, values(t_len * d, 41)),
+            (t_len, d, values(t_len * d, 42)),
+        ];
+        check(&inputs, &|t, v| {
+            let o = t.multi_head_attention(v[0], v[1], v[2], heads);
+            let w = t.leaf(t_len, d, values(t_len * d, 43));
+            let p = t.mul(o, w);
+            t.sum(p)
+        });
+    }
+
+    #[test]
+    fn multi_head_with_one_head_matches_single_head() {
+        let (t_len, d) = (3, 4);
+        let (q, k, v) = (
+            values(t_len * d, 44),
+            values(t_len * d, 45),
+            values(t_len * d, 46),
+        );
+        let mut a = Tape::new();
+        let (qa, ka, va) = (
+            a.leaf(t_len, d, q.clone()),
+            a.leaf(t_len, d, k.clone()),
+            a.leaf(t_len, d, v.clone()),
+        );
+        let oa = a.multi_head_attention(qa, ka, va, 1);
+        let mut b = Tape::new();
+        let (qb, kb, vb) = (
+            b.leaf(t_len, d, q),
+            b.leaf(t_len, d, k),
+            b.leaf(t_len, d, v),
+        );
+        let ob = b.causal_attention(qb, kb, vb);
+        for (x, y) in a.value(oa).iter().zip(b.value(ob)) {
+            assert!((x - y).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn transformer_block_gradient() {
+        let (t_len, d, h) = (3, 4, 6);
+        let gain = |seed| -> Vec<f32> { values(d, seed).iter().map(|x| 1.0 + 0.5 * x).collect() };
+        let inputs = [
+            (t_len, d, values(t_len * d, 47)),
+            (1, d, gain(48)),
+            (d, d, values(d * d, 49)),
+            (d, d, values(d * d, 50)),
+            (d, d, values(d * d, 51)),
+            (d, d, values(d * d, 52)),
+            (1, d, gain(53)),
+            (d, h, values(d * h, 54)),
+            (1, h, values(h, 55)),
+            (h, d, values(h * d, 56)),
+            (1, d, values(d, 57)),
+        ];
+        check(&inputs, &|t, v| {
+            let p = BlockVars {
+                ln1: v[1],
+                wq: v[2],
+                wk: v[3],
+                wv: v[4],
+                wo: v[5],
+                ln2: v[6],
+                w1: v[7],
+                b1: v[8],
+                w2: v[9],
+                b2: v[10],
+            };
+            let out = transformer_block(t, v[0], &p, 2);
+            let w = t.leaf(t_len, d, values(t_len * d, 58));
+            let prod = t.mul(out, w);
+            t.sum(prod)
+        });
     }
 }

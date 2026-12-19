@@ -21,3 +21,5 @@
 - tpt-llm-gpu: GEMM on CUDA through tpt-gpu-primitives (feature `cuda`); needs the upstream fixes in patches/tpt-gpu-cuda-fixes.patch.
 - tpt-llm-model: optional `crucible` feature lowers a transformer block to a TPT-IR graph.
 - tpt-llm-grad: tape-based reverse-mode autodiff (matmul, bias, mul, scale, GELU, softmax, cross-entropy, sum, RMSNorm, single-head causal attention); every backward rule checked against finite differences; a two-layer model trains by gradient descent in the test suite.
+- tpt-llm-grad: embedding gather, column slice and concat, multi-head causal attention, a pre-norm transformer block and `TinyLm`, with whole-model finite-difference checks.
+- tpt-llm CLI: `train --arch transformer` trains `TinyLm` on a shard.

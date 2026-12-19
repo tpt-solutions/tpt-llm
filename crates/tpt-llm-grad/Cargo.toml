@@ -9,7 +9,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tpt-llm-core = { workspace = true }
 libm = "0.2"
+
+[dev-dependencies]
+tpt-llm-opt = { workspace = true }
 
 [lints]
 workspace = true

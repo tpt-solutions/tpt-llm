@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "tpt-llm-core",
  "tpt-llm-data",
+ "tpt-llm-grad",
  "tpt-llm-model",
  "tpt-llm-opt",
  "tpt-llm-rt",
@@ -318,6 +319,8 @@ name = "tpt-llm-grad"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "tpt-llm-core",
+ "tpt-llm-opt",
 ]
 
 [[package]]

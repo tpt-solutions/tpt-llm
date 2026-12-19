@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 tpt-llm-core = { workspace = true }
+tpt-llm-grad = { workspace = true }
 tpt-llm-model = { workspace = true }
 tpt-llm-opt = { workspace = true }
 tpt-llm-rt = { workspace = true }

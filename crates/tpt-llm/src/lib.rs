@@ -6,8 +6,8 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train <shard.tpts> [--steps N] [--dim D] [--hidden H] [--lr X] [--seed S]`: train the small
-//!   next-token MLP (`BigramMlp`) with AdamW. This is not the transformer milestone.
+//! - `train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--lr X] [--seed S]`:
+//!   train with AdamW. `mlp` (default) is `BigramMlp`; `transformer` is `TinyLm`, one attention block on the autodiff tape.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train <shard.tpts> [--steps N] [--dim D] [--hidden H] [--lr X] [--seed S]";
+  tpt-llm train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -186,7 +186,9 @@ fn data_dedup(args: &[String]) -> CliResult {
 fn train(args: &[String]) -> CliResult {
     let (pos, pairs_kv, _) = match split_flags(
         args,
-        &["--steps", "--dim", "--hidden", "--lr", "--seed"],
+        &[
+            "--steps", "--dim", "--hidden", "--lr", "--seed", "--arch", "--heads", "--ctx",
+        ],
         &[],
     ) {
         Ok(v) => v,
@@ -195,6 +197,11 @@ fn train(args: &[String]) -> CliResult {
     let [path] = pos[..] else {
         return usage_error("train needs <shard.tpts>");
     };
+    match flag_str(&pairs_kv, "--arch").unwrap_or("mlp") {
+        "mlp" => {}
+        "transformer" => return train_transformer(path, &pairs_kv),
+        other => return usage_error(&format!("unknown --arch {other}; use mlp or transformer")),
+    }
     let settings = (|| -> Result<_, String> {
         Ok((
             value(&pairs_kv, "--steps", 300usize)?,
@@ -234,6 +241,87 @@ fn train(args: &[String]) -> CliResult {
     let mut last = f32::NAN;
     for step in 0..steps {
         last = model.train_step(&mut opt, &pairs);
+        if step == 0 {
+            first = last;
+        }
+        if step % every == 0 || step + 1 == steps {
+            let _ = writeln!(report, "step {step:>6}  loss {last:.4}");
+        }
+    }
+    let _ = writeln!(report, "loss {first:.4} -> {last:.4}");
+    ok(report)
+}
+
+fn flag_str<'a>(pairs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| *v)
+}
+
+/// Trains `TinyLm` (embedding, one transformer block, output head) on a shard.
+/// Each step uses one document, truncated to `--ctx` tokens, predicting every next token.
+fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
+    let parsed = (|| -> Result<_, String> {
+        Ok((
+            value(pairs, "--steps", 300usize)?,
+            value(pairs, "--dim", 16usize)?,
+            value(pairs, "--hidden", 32usize)?,
+            value(pairs, "--heads", 2usize)?,
+            value(pairs, "--ctx", 32usize)?,
+            value(pairs, "--lr", 0.01f32)?,
+            value(pairs, "--seed", 1u32)?,
+        ))
+    })();
+    let (steps, dim, hidden, heads, ctx, lr, seed) = match parsed {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    if heads == 0 || dim % heads != 0 {
+        return usage_error("--dim must be divisible by --heads");
+    }
+
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    let mut sequences: Vec<Vec<usize>> = Vec::new();
+    for i in 0..reader.num_docs() {
+        let doc: Vec<usize> = reader
+            .doc(i)?
+            .iter()
+            .take(ctx + 1)
+            .map(|t| t as usize)
+            .collect();
+        if doc.len() >= 2 {
+            sequences.push(doc);
+        }
+    }
+    if sequences.is_empty() {
+        return usage_error("shard has no document with at least two tokens");
+    }
+    let vocab = sequences.iter().flatten().copied().max().unwrap_or(0) + 1;
+
+    let config = tpt_llm_grad::lm::LmConfig {
+        vocab,
+        dim,
+        heads,
+        hidden,
+    };
+    let mut model = tpt_llm_grad::lm::TinyLm::new(config, seed);
+    let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
+    let mut report = format!(
+        "training transformer on {} documents, vocab {vocab}, {} parameters\n",
+        sequences.len(),
+        model.num_params()
+    );
+    let every = (steps / 10).max(1);
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    for step in 0..steps {
+        let seq = &sequences[step % sequences.len()];
+        let ids = &seq[..seq.len() - 1];
+        let targets = &seq[1..];
+        last = model.train_step(&mut opt, ids, targets);
         if step == 0 {
             first = last;
         }
