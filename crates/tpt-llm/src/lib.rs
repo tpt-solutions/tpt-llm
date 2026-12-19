@@ -4,6 +4,8 @@
 //! - `shard build <input.txt> <out.tpts> [--vocab N]`: BPE-tokenize one document per line into a shard.
 //! - `data dedup <shard.tpts> [--minhash]`: report what exact (and optionally near-) dedup keeps.
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
+//! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
+//! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
 //! - `train`: not implemented yet; exits with status 2.
 
 use std::error::Error;
@@ -14,7 +16,7 @@ use tpt_llm_core::StreamingTokenizer;
 use tpt_llm_data::{dedup_exact, dedup_minhash, MinHashConfig};
 use tpt_llm_scale::{simulate_data_parallel, DpConfig};
 use tpt_llm_shard::{mmap::MappedShard, write_file, Dtype};
-use tpt_llm_token::Bpe;
+use tpt_llm_token::{Bpe, Unigram};
 
 /// Outcome of a CLI invocation: text for stdout, plus an exit status.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ const USAGE: &str = "usage:
   tpt-llm shard build <input.txt> <out.tpts> [--vocab N]
   tpt-llm data dedup <shard.tpts> [--minhash]
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
+  tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
+  tpt-llm token encode <model.txt> <text.txt>
   tpt-llm train";
 
 fn ok(stdout: String) -> CliResult {
@@ -109,6 +113,11 @@ pub fn run(args: &[String]) -> CliResult {
                 Some((sub, tail)) if sub == "simulate" => scale_simulate(tail),
                 _ => usage_error("expected `scale simulate`"),
             },
+            "token" => match rest.split_first() {
+                Some((sub, tail)) if sub == "train" => token_train(tail),
+                Some((sub, tail)) if sub == "encode" => token_encode(tail),
+                _ => usage_error("expected `token train` or `token encode`"),
+            },
             "train" => Ok(Output {
                 stdout: "error: `train` is not implemented yet (needs tpt-gpu or tpt-crucible)\n"
                     .into(),
@@ -175,6 +184,63 @@ fn data_dedup(args: &[String]) -> CliResult {
         );
     }
     ok(report)
+}
+
+fn token_train(args: &[String]) -> CliResult {
+    let (pos, pairs, _) = match split_flags(args, &["--kind", "--vocab"], &[]) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [corpus, out] = pos[..] else {
+        return usage_error("token train needs <corpus.txt> <model.txt>");
+    };
+    let kind = pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == "--kind")
+        .map_or("bpe", |(_, v)| *v);
+    let vocab: usize = match value(&pairs, "--vocab", 1000) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let text = std::fs::read_to_string(corpus)?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let (model_text, size) = match kind {
+        "bpe" => {
+            let m = Bpe::train(&lines, vocab);
+            (m.to_text(), m.vocab_size())
+        }
+        "unigram" => {
+            let m = Unigram::train(&lines, vocab, 16, true, 4);
+            (m.to_text(), m.vocab_size())
+        }
+        other => return usage_error(&format!("unknown --kind {other}")),
+    };
+    std::fs::write(out, model_text)?;
+    ok(format!("wrote {out}: {kind} model, vocab {size}\n"))
+}
+
+fn token_encode(args: &[String]) -> CliResult {
+    let (pos, _, _) = match split_flags(args, &[], &[]) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [model_path, text_path] = pos[..] else {
+        return usage_error("token encode needs <model.txt> <text.txt>");
+    };
+    let model_text = std::fs::read_to_string(model_path)?;
+    let text = std::fs::read_to_string(text_path)?;
+    let ids: Vec<u32> = if model_text.starts_with("tpt-bpe") {
+        let m = Bpe::from_text(&model_text).map_err(|e| format!("bad model: {e:?}"))?;
+        m.encode(&text)
+    } else if model_text.starts_with("tpt-unigram") {
+        let m = Unigram::from_text(&model_text).map_err(|e| format!("bad model: {e:?}"))?;
+        m.encode(&text)
+    } else {
+        return usage_error("unrecognized model file");
+    };
+    let joined: Vec<String> = ids.iter().map(u32::to_string).collect();
+    ok(format!("{} tokens: {}\n", ids.len(), joined.join(" ")))
 }
 
 fn scale_simulate(args: &[String]) -> CliResult {
