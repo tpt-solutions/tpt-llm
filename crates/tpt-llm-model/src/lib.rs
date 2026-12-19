@@ -17,6 +17,12 @@ extern crate alloc;
 #[cfg(feature = "crucible")]
 pub mod crucible;
 
+pub mod rwkv;
+pub mod ssm;
+
+pub use rwkv::RwkvBlock;
+pub use ssm::{HybridBlock, MambaBlock};
+
 use tpt_llm_core::adapters::{BackendError, MatmulBackend};
 use tpt_llm_core::{Matrix, Module};
 use tpt_llm_rt::Rng;
@@ -61,6 +67,31 @@ pub fn add<const R: usize, const C: usize>(
         }
     }
     out
+}
+
+/// Row-wise RMS normalization of one token vector.
+pub(crate) fn rms_row<const D: usize>(norm: &RmsNorm<D>, x: &[f32; D]) -> [f32; D] {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / D as f32;
+    let inv = 1.0 / libm::sqrtf(ms + norm.eps);
+    let mut out = [0.0f32; D];
+    for d in 0..D {
+        out[d] = x[d] * inv * norm.gain[d];
+    }
+    out
+}
+
+/// SiLU (swish): `x * sigmoid(x)`.
+pub(crate) fn silu(x: f32) -> f32 {
+    x / (1.0 + libm::expf(-x))
+}
+
+/// Softplus, `ln(1 + e^x)`, computed without overflow for large `x`.
+pub(crate) fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        libm::log1pf(libm::expf(x))
+    }
 }
 
 /// Fully connected layer: `y = x W + b`, input `[N x I]`, output `[N x O]`.
