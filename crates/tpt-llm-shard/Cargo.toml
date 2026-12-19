@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["tokens", "mmap", "shard", "dataset", "binary-format"]
+categories = ["encoding", "filesystem", "data-structures"]
 
 [dependencies]
 tpt-llm-core = { workspace = true }
