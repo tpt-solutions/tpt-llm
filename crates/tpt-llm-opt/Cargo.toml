@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["optimizer", "adamw", "lion", "sophia", "muon"]
+categories = ["science", "mathematics", "algorithms"]
 
 [dependencies]
 tpt-llm-core = { workspace = true }
