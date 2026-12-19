@@ -15,6 +15,7 @@
 - deny.toml: dropped unmatched license allowances; checks all optional features; documented ignore for RUSTSEC-2025-0141 (bincode, via tpt-crucible-common).
 - tpt-llm-opt: fp16 and FP8 E4M3 rounding functions.
 - tpt-llm-token: Unigram hard-EM training with pruning.
+- tpt-llm-model: BigramMlp next-token model with a hand-written backward pass (checked by finite differences) and a training test; tpt-llm `train` subcommand on shards (AdamW). Not the transformer training path.
 - Examples: throughput benchmarks for tokenizers and the data pipeline (`cargo run --release --example bench`).
 - tpt-llm-model: Mamba, RWKV-4 and hybrid attention+Mamba blocks (CPU reference, streaming step API).
 - tpt-llm-gpu: GEMM on CUDA through tpt-gpu-primitives (feature `cuda`); needs the upstream fixes in patches/tpt-gpu-cuda-fixes.patch.

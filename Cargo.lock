@@ -284,6 +284,9 @@ version = "0.1.0"
 dependencies = [
  "tpt-llm-core",
  "tpt-llm-data",
+ "tpt-llm-model",
+ "tpt-llm-opt",
+ "tpt-llm-rt",
  "tpt-llm-scale",
  "tpt-llm-shard",
  "tpt-llm-token",
@@ -317,6 +320,7 @@ dependencies = [
  "libm",
  "tpt-crucible-common",
  "tpt-llm-core",
+ "tpt-llm-opt",
  "tpt-llm-rt",
  "trybuild",
 ]

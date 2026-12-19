@@ -19,6 +19,7 @@ pub mod crucible;
 
 pub mod rwkv;
 pub mod ssm;
+pub mod train;
 
 pub use rwkv::RwkvBlock;
 pub use ssm::{HybridBlock, MambaBlock};

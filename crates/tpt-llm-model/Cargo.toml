@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 tpt-llm-core = { workspace = true }
 tpt-llm-rt = { workspace = true }
+tpt-llm-opt = { workspace = true }
 libm = "0.2"
 
 # Lowers a block to a TPT-IR graph for the tpt-crucible backend (std only).

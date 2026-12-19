@@ -61,7 +61,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `tpt-llm-model`: Mamba, RWKV, Hybrid — CPU reference: `MambaBlock` (selective scan, sequential not parallel), `RwkvBlock` (RWKV-4 time/channel mix with the stable WKV recurrence, checked against a naive sum), `HybridBlock` (attention then Mamba). Streaming `step` API; forward equals stepwise decoding in tests. Simplifications are documented in `ssm.rs` and `rwkv.rs`.
 - [ ] Graph lowering to tpt-gpu backend — matmul only so far: `tpt-llm-gpu::GpuMatmul` runs GEMM on the RTX 3050 through tpt-gpu-primitives (CUDA loaded at runtime). Verified against the CPU result (max error 4e-7) using a local copy of tpt-gpu with `patches/tpt-gpu-cuda-fixes.patch` applied. Upstream tpt-gpu at 849117b does not compile the `cuda` feature and its gemm passes host pointers to cuBLAS; those fixes are not merged upstream. Full graph lowering (attention, norms, MLP) to tpt-gpu is not started.
 - [x] Graph lowering to tpt-crucible backend — `tpt-llm-model` feature `crucible` lowers a TransformerBlock to a TPT-IR graph (tpt-crucible-common, git dep), validated and round-tripped. The backend that executes the graph is in tpt-crucible and not tested here.
-- [ ] Milestone: train 125M model on one node with verified optimizer steps
+- [ ] Milestone: train 125M model on one node with verified optimizer steps. Partial: `tpt-llm-model::train::BigramMlp` (embedding → GELU MLP → softmax) has a hand-written backward pass checked against finite differences, and `tpt-llm train` runs AdamW on a shard. Still open: reverse-mode autodiff for the transformer, Mamba and RWKV blocks, and the 125M-scale run itself.
 
 ## Phase 4: Scale (wk 11-14)
 - [ ] `tpt-llm-scale`: tpt-tessera integration — not started. tpt-tessera is at github.com/tpt-labs/tpt-tessera (MIT/Apache); its public trait is a photonics layer, not P2P networking.
@@ -74,7 +74,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] Milestone: heterogeneous simulated cluster survives dropouts — simulated: per-node speeds, a per-step deadline with straggler exclusion, speed-aware shard assignment, and dropouts in the same run (tests in tpt-llm-scale). Still in-process, not networked.
 
 ## Cross-cutting
-- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate, token train/encode done. `train` exits 2 (not implemented; needs autodiff).
+- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate, token train/encode done. `train` trains the small next-token MLP on a shard (`--steps --dim --hidden --lr --seed`). It is not the transformer training path, which needs autodiff.
 - [x] Benchmarks — example harnesses (std Instant, no criterion): `tpt-llm-token` and `tpt-llm-data` examples. Run with `--release`. Not yet tracked against a baseline.
 - [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist

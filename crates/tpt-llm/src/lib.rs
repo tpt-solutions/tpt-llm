@@ -6,7 +6,8 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train`: not implemented yet; exits with status 2.
+//! - `train <shard.tpts> [--steps N] [--dim D] [--hidden H] [--lr X] [--seed S]`: train the small
+//!   next-token MLP (`BigramMlp`) with AdamW. This is not the transformer milestone.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -35,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train";
+  tpt-llm train <shard.tpts> [--steps N] [--dim D] [--hidden H] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -118,11 +119,7 @@ pub fn run(args: &[String]) -> CliResult {
                 Some((sub, tail)) if sub == "encode" => token_encode(tail),
                 _ => usage_error("expected `token train` or `token encode`"),
             },
-            "train" => Ok(Output {
-                stdout: "error: `train` is not implemented yet (needs tpt-gpu or tpt-crucible)\n"
-                    .into(),
-                status: 2,
-            }),
+            "train" => train(rest),
             other => usage_error(&format!("unknown command {other}")),
         },
     }
@@ -183,6 +180,68 @@ fn data_dedup(args: &[String]) -> CliResult {
             near.iter().filter(|&&k| k).count()
         );
     }
+    ok(report)
+}
+
+fn train(args: &[String]) -> CliResult {
+    let (pos, pairs_kv, _) = match split_flags(
+        args,
+        &["--steps", "--dim", "--hidden", "--lr", "--seed"],
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let [path] = pos[..] else {
+        return usage_error("train needs <shard.tpts>");
+    };
+    let settings = (|| -> Result<_, String> {
+        Ok((
+            value(&pairs_kv, "--steps", 300usize)?,
+            value(&pairs_kv, "--dim", 16usize)?,
+            value(&pairs_kv, "--hidden", 32usize)?,
+            value(&pairs_kv, "--lr", 0.01f32)?,
+            value(&pairs_kv, "--seed", 1u64)?,
+        ))
+    })();
+    let (steps, dim, hidden, lr, seed) = match settings {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    let mut docs: Vec<Vec<u32>> = Vec::with_capacity(reader.num_docs());
+    for i in 0..reader.num_docs() {
+        docs.push(reader.doc(i)?.iter().collect());
+    }
+    let pairs = tpt_llm_model::train::pairs_from_docs(docs.iter().map(Vec::as_slice));
+    if pairs.is_empty() {
+        return usage_error("shard has no adjacent token pairs to train on");
+    }
+    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+
+    let mut rng = tpt_llm_rt::SplitMix64::new(seed);
+    let mut model = tpt_llm_model::train::BigramMlp::init(vocab, dim, hidden, &mut rng);
+    let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
+    let mut report = format!(
+        "training on {} pairs, vocab {vocab}, {} parameters\n",
+        pairs.len(),
+        model.num_params()
+    );
+    let every = (steps / 10).max(1);
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    for step in 0..steps {
+        last = model.train_step(&mut opt, &pairs);
+        if step == 0 {
+            first = last;
+        }
+        if step % every == 0 || step + 1 == steps {
+            let _ = writeln!(report, "step {step:>6}  loss {last:.4}");
+        }
+    }
+    let _ = writeln!(report, "loss {first:.4} -> {last:.4}");
     ok(report)
 }
 
