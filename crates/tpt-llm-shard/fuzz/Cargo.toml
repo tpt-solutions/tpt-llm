@@ -1,0 +1,23 @@
+[package]
+name = "tpt-llm-shard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.tpt-llm-shard]
+path = ".."
+
+[[bin]]
+name = "shard_reader"
+path = "fuzz_targets/shard_reader.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -18,7 +18,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `cargo check --workspace` passes
 - [x] `cargo deny check licenses bans sources` passes
 - [x] no_std crates build for thumbv6m-none-eabi
-- [ ] `git init`, first commit, create GitHub repo tpt-solutions/tpt-llm
+- [x] `git init`, first commit, create GitHub repo tpt-solutions/tpt-llm — repo exists and master is pushed.
 - [x] Run `cargo deny check advisories` (needs advisory DB / network)
 - [x] Drop unused `Zlib` allowance if still unmatched after deps land — Unicode-3.0, ISC, BSD-2/3 dropped (unmatched). Zlib kept: bytemuck's MIT arm is used, but Zlib is a matched license.
 - [x] Remove `missing_docs` warnings as crates fill in — no missing_docs warnings in current build.
@@ -37,7 +37,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `tpt-llm-shard`: format spec (header, magic, version, dtype u16/u32, token array, doc-boundary index)
 - [x] `tpt-llm-shard`: writer — ShardWriter; doc index held in memory (8 bytes/doc).
 - [x] `tpt-llm-shard`: mmap reader with zero-copy token slices — memmap2, via MappedShard.
-- [ ] `tpt-llm-shard`: fuzz the header/index parser — deterministic mutation fuzz test; cargo-fuzz not set up (needs nightly).
+- [ ] `tpt-llm-shard`: fuzz the header/index parser — stable tests cover random bytes, magic-prefixed inputs and whole-file mutations (2 tests, ~50k inputs). A cargo-fuzz target is in `crates/tpt-llm-shard/fuzz`. libFuzzer does not link on this Windows machine (no MSVC sanitizer runtime in the nightly toolchain), and the WSL Ubuntu disk is missing. Run `cargo +nightly fuzz run shard_reader` on Linux CI to close this.
 - [x] `tpt-llm-data`: ZeroCopyStream implementation
 - [x] `tpt-llm-data`: shuffling
 - [x] `tpt-llm-data`: exact dedup
@@ -75,7 +75,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 
 ## Cross-cutting
 - [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate, token train/encode done. `train` trains on a shard: `--arch mlp` (default, `BigramMlp`) or `--arch transformer` (`TinyLm`, one attention block on the tape, with `--heads --ctx`).
-- [x] Benchmarks — example harnesses (std Instant, no criterion): `tpt-llm-token` and `tpt-llm-data` examples. Run with `--release`. Not yet tracked against a baseline.
+- [x] Benchmarks — example harnesses (std Instant, no criterion): `tpt-llm-token` and `tpt-llm-data` examples. Run with `--release`. Baseline recorded in `BENCHMARKS.md`.
 - [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist
 

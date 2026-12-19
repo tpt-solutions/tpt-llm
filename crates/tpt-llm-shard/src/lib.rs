@@ -576,4 +576,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn random_bytes_and_whole_file_mutations_never_panic() {
+        // Stable-toolchain counterpart of the cargo-fuzz target in fuzz/. Covers arbitrary
+        // byte strings (some begin with the magic so they pass the first check) and
+        // mutations anywhere in a valid file, not only the header.
+        let mut state = 0x0bad_c0de_dead_beefu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let valid = build(Dtype::U16, &docs());
+        for round in 0..30_000 {
+            let bytes: Vec<u8> = if round % 2 == 0 {
+                let len = (next() % 256) as usize;
+                let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                if round % 4 == 0 && b.len() >= 8 {
+                    b[..8].copy_from_slice(b"TPTSHARD");
+                }
+                b
+            } else {
+                let mut b = valid.clone();
+                for _ in 0..1 + (next() % 6) as usize {
+                    let pos = (next() as usize) % b.len();
+                    b[pos] ^= next() as u8 | 1;
+                }
+                b
+            };
+            if let Ok(r) = ShardReader::from_bytes(&bytes) {
+                let _ = r.verify_checksum();
+                for i in 0..r.num_docs() + 1 {
+                    let _ = r.doc(i);
+                }
+            }
+        }
+    }
 }
