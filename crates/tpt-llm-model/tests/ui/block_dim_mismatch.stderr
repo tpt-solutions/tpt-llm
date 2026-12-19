@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/block_dim_mismatch.rs:14:46
+   |
+14 |     let _: Matrix<f32, 2, 8> = block.forward(&x);
+   |                                      ------- ^^ expected `8`, found `4`
+   |                                      |
+   |                                      arguments to this method are incorrect
+   |
+   = note: expected reference `&Matrix<f32, 2, 8>`
+              found reference `&Matrix<f32, 2, 4>`
+note: method defined here
+  --> $WORKSPACE/crates/tpt-llm-core/src/lib.rs
+   |
+   |     fn forward(&self, input: &Input) -> Output;
+   |        ^^^^^^^

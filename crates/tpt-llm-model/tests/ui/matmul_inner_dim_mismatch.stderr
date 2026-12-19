@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/matmul_inner_dim_mismatch.rs:7:24
+  |
+7 |     let _ = matmul(&a, &b);
+  |             ------     ^^ expected `3`, found `1`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected reference `&Matrix<f32, 3, _>`
+             found reference `&Matrix<f32, 1, 2>`
+note: function defined here
+ --> src/lib.rs
+  |
+  | pub fn matmul<const M: usize, const K: usize, const N: usize>(
+  |        ^^^^^^
