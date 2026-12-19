@@ -68,7 +68,7 @@ Target: a 5–10M parameter transformer. Candidate sizes (vocab 2048, ctx 128, 4
 | dim | layers | parameters |
 |---|---|---|
 | 256 | 4 | 3.4M (vocab 512) |
-| 320 | 6 | 7.7M (vocab 2048, chosen) |
+| 320 | 6 | 8.7M (vocab 2048, chosen) |
 | 384 | 6 | 11.0M (vocab 512) |
 
 Corpus: 24 public-domain Project Gutenberg books (Austen, Dickens, Doyle, Melville, Shelley,
@@ -76,6 +76,16 @@ Wells, Stoker and others), with the Gutenberg licence header and footer removed.
 per line gives 67,409 documents, a 2048-token BPE shard of 12.3 MB. Public-domain status
 depends on jurisdiction; the Gutenberg licence applies to the boilerplate, not the texts.
 
-Speed, CPU release, 7.7M model, batch 8, ctx 128, 200 steps: 13 m 56 s wall, train loss
+Speed, CPU release, 8.7M model, batch 8, ctx 128, 200 steps: 13 m 56 s wall, train loss
 7.81 → 5.16, validation loss 6.33 (perplexity 559, uniform guess 2048 tokens' ln = 7.62).
 That is about 0.5 s per 128-token sequence, so one pass over the corpus takes hours on CPU.
+
+First full CPU run: transformer dim 320, 6 layers, 4 heads, hidden 1280, ctx 128, vocab 2048
+(8,699,008 parameters), 3,000 steps, batch 8, lr 0.001, seed 1, 2% validation split (1,348
+validation sequences). Train loss 7.81 → 4.51 (noisy, one batch per step). Validation loss
+7.78 at step 0, 5.02 at step 2999 (perplexity 152; uniform guess 2048 tokens). The loss is still
+falling at the end, so the model is undertrained for its size. No checkpoint is written.
+
+GPU path, same model, 40 steps (`--gpu`, local tpt-gpu patch): 18 min 30 s, 0 CPU fallbacks,
+about 5x slower than the CPU for this model. Each matmul copies its weights to the GPU, so
+keeping weights on the device is the likely fix.
