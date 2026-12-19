@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["transformer", "mamba", "rwkv", "llm", "const-generics"]
+categories = ["science", "artificial-intelligence", "mathematics"]
 
 [dependencies]
 tpt-llm-core = { workspace = true }
