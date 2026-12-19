@@ -60,3 +60,22 @@ Batching (`--batch B`, mean gradient over B sequences per step), same corpus and
 At equal sequence visits, batching is worse on validation: it takes 8x fewer updates at the same
 learning rate. The benefit is a smoother loss curve, not better sample efficiency. The default
 stays `--batch 1`.
+
+## Scale target and corpus
+
+Target: a 5–10M parameter transformer. Candidate sizes (vocab 2048, ctx 128, 4 heads, hidden 4×dim):
+
+| dim | layers | parameters |
+|---|---|---|
+| 256 | 4 | 3.4M (vocab 512) |
+| 320 | 6 | 7.7M (vocab 2048, chosen) |
+| 384 | 6 | 11.0M (vocab 512) |
+
+Corpus: 24 public-domain Project Gutenberg books (Austen, Dickens, Doyle, Melville, Shelley,
+Wells, Stoker and others), with the Gutenberg licence header and footer removed. One paragraph
+per line gives 67,409 documents, a 2048-token BPE shard of 12.3 MB. Public-domain status
+depends on jurisdiction; the Gutenberg licence applies to the boilerplate, not the texts.
+
+Speed, CPU release, 7.7M model, batch 8, ctx 128, 200 steps: 13 m 56 s wall, train loss
+7.81 → 5.16, validation loss 6.33 (perplexity 559, uniform guess 2048 tokens' ln = 7.62).
+That is about 0.5 s per 128-token sequence, so one pass over the corpus takes hours on CPU.
