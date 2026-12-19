@@ -8,5 +8,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[dependencies]
+tpt-llm-core = { workspace = true }
+tpt-llm-rt = { workspace = true }
+tpt-llm-shard = { workspace = true }
+
 [lints]
 workspace = true
