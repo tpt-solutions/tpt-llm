@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["llm", "traits", "no-std", "tensor", "pretraining"]
+categories = ["science", "mathematics", "no-std"]
 
 [lints]
 workspace = true
