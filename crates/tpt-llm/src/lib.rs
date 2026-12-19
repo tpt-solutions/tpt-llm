@@ -6,7 +6,7 @@
 //! - `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...`: simulated data-parallel run.
 //! - `token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]`: learn a tokenizer.
 //! - `token encode <model.txt> <text.txt>`: print the token IDs for a text file.
-//! - `train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--lr X] [--seed S]`:
+//! - `train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--lr X] [--seed S]`:
 //!   train with AdamW. `mlp` (default) is `BigramMlp`; `transformer` is `TinyLm`, one attention block on the autodiff tape.
 
 use std::error::Error;
@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   tpt-llm scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...
   tpt-llm token train <corpus.txt> <model.txt> [--kind bpe|unigram] [--vocab N]
   tpt-llm token encode <model.txt> <text.txt>
-  tpt-llm train <shard.tpts> [--arch mlp|transformer] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--lr X] [--seed S]";
+  tpt-llm train <shard.tpts> [--arch mlp|transformer|mamba|rwkv] [--steps N] [--dim D] [--hidden H] [--heads K] [--ctx T] [--layers L] [--state S] [--lr X] [--seed S]";
 
 fn ok(stdout: String) -> CliResult {
     Ok(Output { stdout, status: 0 })
@@ -188,7 +188,7 @@ fn train(args: &[String]) -> CliResult {
         args,
         &[
             "--steps", "--dim", "--hidden", "--lr", "--seed", "--arch", "--heads", "--ctx",
-            "--layers",
+            "--layers", "--state",
         ],
         &[],
     ) {
@@ -200,7 +200,7 @@ fn train(args: &[String]) -> CliResult {
     };
     match flag_str(&pairs_kv, "--arch").unwrap_or("mlp") {
         "mlp" => {}
-        "transformer" => return train_transformer(path, &pairs_kv),
+        "transformer" | "mamba" | "rwkv" => return train_lm(path, &pairs_kv),
         other => return usage_error(&format!("unknown --arch {other}; use mlp or transformer")),
     }
     let settings = (|| -> Result<_, String> {
@@ -261,9 +261,14 @@ fn flag_str<'a>(pairs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| *v)
 }
 
-/// Trains `TinyLm` (embedding, one transformer block, output head) on a shard.
+/// Trains `TinyLm` on a shard, with a transformer, Mamba or RWKV block stack.
 /// Each step uses one document, truncated to `--ctx` tokens, predicting every next token.
-fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
+fn train_lm(path: &str, pairs: &[(&str, &str)]) -> CliResult {
+    let arch = match flag_str(pairs, "--arch").unwrap_or("transformer") {
+        "mamba" => tpt_llm_grad::lm::Arch::Mamba,
+        "rwkv" => tpt_llm_grad::lm::Arch::Rwkv,
+        _ => tpt_llm_grad::lm::Arch::Transformer,
+    };
     let parsed = (|| -> Result<_, String> {
         Ok((
             value(pairs, "--steps", 300usize)?,
@@ -272,19 +277,23 @@ fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
             value(pairs, "--heads", 2usize)?,
             value(pairs, "--ctx", 32usize)?,
             value(pairs, "--layers", 1usize)?,
+            value(pairs, "--state", 4usize)?,
             value(pairs, "--lr", 0.01f32)?,
             value(pairs, "--seed", 1u32)?,
         ))
     })();
-    let (steps, dim, hidden, heads, ctx, layers, lr, seed) = match parsed {
+    let (steps, dim, hidden, heads, ctx, layers, state, lr, seed) = match parsed {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
-    if heads == 0 || dim % heads != 0 {
+    if arch == tpt_llm_grad::lm::Arch::Transformer && (heads == 0 || dim % heads != 0) {
         return usage_error("--dim must be divisible by --heads");
     }
     if layers == 0 {
         return usage_error("--layers must be at least 1");
+    }
+    if arch == tpt_llm_grad::lm::Arch::Mamba && state == 0 {
+        return usage_error("--state must be at least 1");
     }
 
     let shard = MappedShard::open(path)?;
@@ -311,12 +320,14 @@ fn train_transformer(path: &str, pairs: &[(&str, &str)]) -> CliResult {
         dim,
         heads,
         hidden,
+        state,
         layers,
+        arch,
     };
     let mut model = tpt_llm_grad::lm::TinyLm::new(config, seed);
     let mut opt = tpt_llm_opt::AdamW::new(lr, 0.0);
     let mut report = format!(
-        "training transformer on {} documents, vocab {vocab}, {} parameters\n",
+        "training {arch:?} on {} documents, vocab {vocab}, {} parameters\n",
         sequences.len(),
         model.num_params()
     );

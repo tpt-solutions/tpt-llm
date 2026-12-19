@@ -25,4 +25,6 @@
 - tpt-llm CLI: `train --arch transformer` trains `TinyLm` on a shard.
 - tpt-llm-opt: AdamW `with_precision` (bf16, fp16, E4M3) with an f32 master copy.
 - tpt-llm-grad: Mamba block on the tape, matching the model crate to 1e-4; RWKV WKV mixing on the tape in stable softmax form; SiLU, softplus, exp and row-broadcast multiply ops.
+- tpt-llm-grad: RWKV-4 block on the tape (token shift, time and channel mix), matching the model crate to 1e-4; sigmoid and ReLU ops.
+- tpt-llm-grad: `TinyLm` takes an architecture (transformer, Mamba or RWKV); CLI `train --arch mamba|rwkv` as well as transformer, with `--state` for Mamba.
 - tpt-llm-grad: `TinyLm` stacks transformer blocks (`layers` config, CLI `--layers`); diagonal selective state-space scan (Mamba's recurrence) with backpropagation through time, checked by finite differences.

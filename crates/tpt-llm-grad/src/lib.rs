@@ -102,6 +102,10 @@ enum Op {
         x: usize,
         w: usize,
     },
+    /// Logistic sigmoid, elementwise.
+    Sigmoid(usize),
+    /// `max(x, 0)`, elementwise.
+    Relu(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +471,20 @@ impl Tape {
         self.push(r, c, out, Op::Exp(a.0))
     }
 
+    /// Logistic sigmoid, elementwise.
+    pub fn sigmoid(&mut self, a: Var) -> Var {
+        let (r, c) = self.shape(a);
+        let out = self.nodes[a.0].value.iter().map(|&x| sigmoid(x)).collect();
+        self.push(r, c, out, Op::Sigmoid(a.0))
+    }
+
+    /// `max(x, 0)`, elementwise.
+    pub fn relu(&mut self, a: Var) -> Var {
+        let (r, c) = self.shape(a);
+        let out = self.nodes[a.0].value.iter().map(|&x| x.max(0.0)).collect();
+        self.push(r, c, out, Op::Relu(a.0))
+    }
+
     /// Multiplies every row of `x [r×c]` elementwise by the `1×c` row `w`.
     pub fn mul_row(&mut self, x: Var, w: Var) -> Var {
         let (r, c) = self.shape(x);
@@ -828,6 +846,20 @@ impl Tape {
                     let da = zip(&out_grad, &node.value, |g, y| g * y);
                     accumulate(&mut grads, *a, &da);
                 }
+                Op::Sigmoid(a) => {
+                    let da = zip(&out_grad, &node.value, |g, y| g * y * (1.0 - y));
+                    accumulate(&mut grads, *a, &da);
+                }
+                Op::Relu(a) => {
+                    let da = zip(&out_grad, &self.nodes[*a].value, |g, x| {
+                        if x > 0.0 {
+                            g
+                        } else {
+                            0.0
+                        }
+                    });
+                    accumulate(&mut grads, *a, &da);
+                }
                 Op::MulRow { x, w } => {
                     let (r, c) = (node.rows, node.cols);
                     let xv = &self.nodes[*x].value;
@@ -946,6 +978,11 @@ pub fn gelu_grad(x: f32) -> f32 {
     let u = C * (x + 0.044_715 * x * x * x);
     let t = libm::tanhf(u);
     0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * C * (1.0 + 3.0 * 0.044_715 * x * x)
+}
+
+/// Logistic sigmoid.
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + libm::expf(-x))
 }
 
 /// SiLU, `x·σ(x)`, as in `tpt_llm_model`.
@@ -1217,6 +1254,156 @@ pub fn mamba_block(tape: &mut Tape, x: Var, p: &MambaVars) -> Var {
     let out = tape.matmul(gated, p.out_w);
     let out = tape.add_bias(out, p.out_b);
     tape.add(x, out)
+}
+
+/// A linear layer as tape handles: weight `I×O` and bias `1×O`, with `x · W + b`.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearVars {
+    /// Weight, `I×O`.
+    pub w: Var,
+    /// Bias, `1×O`.
+    pub b: Var,
+}
+
+impl LinearVars {
+    fn apply(&self, tape: &mut Tape, x: Var) -> Var {
+        let y = tape.matmul(x, self.w);
+        tape.add_bias(y, self.b)
+    }
+}
+
+/// Learned parameters of one RWKV-4 block, as tape handles. Matches
+/// `tpt_llm_model::RwkvBlock` (with RMSNorm in place of LayerNorm, as there).
+#[derive(Clone, Copy, Debug)]
+pub struct RwkvVars {
+    /// Norm before time mixing, `1×D`.
+    pub ln1: Var,
+    /// Norm before channel mixing, `1×D`.
+    pub ln2: Var,
+    /// Time-mix token-shift weight for the key, `1×D`.
+    pub mix_k: Var,
+    /// Time-mix token-shift weight for the value, `1×D`.
+    pub mix_v: Var,
+    /// Time-mix token-shift weight for the receptance, `1×D`.
+    pub mix_r: Var,
+    /// Raw per-channel decay; the decay rate is `exp(decay)`, `1×D`.
+    pub decay: Var,
+    /// Per-channel bonus for the current token, `1×D`.
+    pub first: Var,
+    /// Channel-mix token-shift weight for the key, `1×D`.
+    pub cmix_k: Var,
+    /// Channel-mix token-shift weight for the receptance, `1×D`.
+    pub cmix_r: Var,
+    /// Time-mix key projection.
+    pub wk: LinearVars,
+    /// Time-mix value projection.
+    pub wv: LinearVars,
+    /// Time-mix receptance projection.
+    pub wr: LinearVars,
+    /// Time-mix output projection.
+    pub wo: LinearVars,
+    /// Channel-mix key projection.
+    pub ck: LinearVars,
+    /// Channel-mix value projection.
+    pub cv: LinearVars,
+    /// Channel-mix receptance projection.
+    pub cr: LinearVars,
+}
+
+impl RwkvVars {
+    /// Number of tensors, in the order [`RwkvVars::from_slice`] reads them.
+    pub const COUNT: usize = 9 + 7 * 2;
+
+    /// Builds the handles from [`Var`]s in declaration order: ln1, ln2, mix_k, mix_v,
+    /// mix_r, decay, first, cmix_k, cmix_r, then each linear's weight and bias for
+    /// wk, wv, wr, wo, ck, cv, cr.
+    pub fn from_slice(v: &[Var]) -> Self {
+        assert_eq!(
+            v.len(),
+            Self::COUNT,
+            "RwkvVars needs {} tensors",
+            Self::COUNT
+        );
+        let lin = |i: usize| LinearVars {
+            w: v[9 + 2 * i],
+            b: v[10 + 2 * i],
+        };
+        RwkvVars {
+            ln1: v[0],
+            ln2: v[1],
+            mix_k: v[2],
+            mix_v: v[3],
+            mix_r: v[4],
+            decay: v[5],
+            first: v[6],
+            cmix_k: v[7],
+            cmix_r: v[8],
+            wk: lin(0),
+            wv: lin(1),
+            wr: lin(2),
+            wo: lin(3),
+            ck: lin(4),
+            cv: lin(5),
+            cr: lin(6),
+        }
+    }
+}
+
+/// The previous position's row for each row of `u` (`T×D`): row `t` becomes row `t-1`,
+/// and row 0 becomes zero. This is RWKV's token shift.
+fn shift_prev(tape: &mut Tape, u: Var) -> Var {
+    let (t_len, d) = tape.shape(u);
+    let ids: Vec<usize> = (0..t_len).map(|t| t.saturating_sub(1)).collect();
+    let shifted = tape.gather(u, &ids);
+    let valid: Vec<f32> = (0..t_len)
+        .flat_map(|t| core::iter::repeat(if t >= 1 { 1.0 } else { 0.0 }).take(d))
+        .collect();
+    let mask = tape.leaf(t_len, d, valid);
+    tape.mul(shifted, mask)
+}
+
+/// Token-shift mix `u + mix ⊙ (prev − u)`, which equals `mix·u + (1 − mix)·prev`.
+fn token_mix(tape: &mut Tape, u: Var, prev: Var, mix: Var) -> Var {
+    let neg_u = tape.scale(u, -1.0);
+    let diff = tape.add(prev, neg_u);
+    let scaled = tape.mul_row(diff, mix);
+    tape.add(u, scaled)
+}
+
+/// One RWKV-4 block over a `T×D` sequence:
+/// `h = x + TimeMix(Norm(x))`, then `h + σ(r_c) · V_c(ReLU(K_c(·))²)`.
+/// Mirrors `tpt_llm_model::RwkvBlock::forward`.
+pub fn rwkv_block(tape: &mut Tape, x: Var, p: &RwkvVars) -> Var {
+    // Time mixing.
+    let u = tape.rms_norm(x, p.ln1, NORM_EPS);
+    let prev = shift_prev(tape, u);
+    let xk = token_mix(tape, u, prev, p.mix_k);
+    let xv = token_mix(tape, u, prev, p.mix_v);
+    let xr = token_mix(tape, u, prev, p.mix_r);
+    let k = p.wk.apply(tape, xk);
+    let v = p.wv.apply(tape, xv);
+    let r = p.wr.apply(tape, xr);
+    // The WKV op takes the positive decay rate exp(decay).
+    let rate = tape.exp(p.decay);
+    let wkv = tape.wkv(k, v, rate, p.first);
+    let gate = tape.sigmoid(r);
+    let gated = tape.mul(gate, wkv);
+    let time_out = p.wo.apply(tape, gated);
+    let h = tape.add(x, time_out);
+
+    // Channel mixing.
+    let u2 = tape.rms_norm(h, p.ln2, NORM_EPS);
+    let prev2 = shift_prev(tape, u2);
+    let ck_in = token_mix(tape, u2, prev2, p.cmix_k);
+    let cr_in = token_mix(tape, u2, prev2, p.cmix_r);
+    let kc = p.ck.apply(tape, ck_in);
+    let kc = tape.relu(kc);
+    let relu_sq = tape.mul(kc, kc);
+    let vc = p.cv.apply(tape, relu_sq);
+    let rc = p.cr.apply(tape, cr_in);
+    let gate_c = tape.sigmoid(rc);
+    let mixed = tape.mul(gate_c, vc);
+    tape.add(h, mixed)
 }
 
 #[cfg(test)]
@@ -1905,6 +2092,101 @@ mod tests {
 
         let p = MambaVars::from_slice(&leaves[1..]);
         let out = mamba_block(&mut tape, xv, &p);
+
+        let expected: Matrix<f32, T, D> = blk.forward(&Matrix(x.clone().try_into().unwrap()));
+        for (t, row) in expected.0.iter().enumerate() {
+            for (d, &e) in row.iter().enumerate() {
+                let got = tape.value(out)[t * D + d];
+                assert!(
+                    (got - e).abs() < 1e-4,
+                    "t={t} d={d}: tape {got} vs model {e}"
+                );
+            }
+        }
+    }
+
+    /// Inputs for an RWKV block, in [`RwkvVars::from_slice`] order, preceded by `x`.
+    fn rwkv_inputs(t_len: usize, d: usize) -> Vec<(usize, usize, Vec<f32>)> {
+        let small = |len, seed| -> Vec<f32> { values(len, seed).iter().map(|x| 0.5 * x).collect() };
+        let gain = |seed| -> Vec<f32> { values(d, seed).iter().map(|x| 1.0 + 0.3 * x).collect() };
+        let mix = |seed| -> Vec<f32> { values(d, seed).iter().map(|x| 0.5 + 0.3 * x).collect() };
+        let mut v = vec![
+            (t_len, d, small(t_len * d, 120)), // x
+            (1, d, gain(121)),                 // ln1
+            (1, d, gain(122)),                 // ln2
+            (1, d, mix(123)),                  // mix_k
+            (1, d, mix(124)),                  // mix_v
+            (1, d, mix(125)),                  // mix_r
+            (1, d, small(d, 126)),             // decay
+            (1, d, small(d, 127)),             // first
+            (1, d, mix(128)),                  // cmix_k
+            (1, d, mix(129)),                  // cmix_r
+        ];
+        for seed in 130..144u32 {
+            if (seed - 130) % 2 == 0 {
+                v.push((d, d, small(d * d, seed)));
+            } else {
+                v.push((1, d, small(d, seed)));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn rwkv_block_gradient() {
+        let (t_len, d) = (4, 3);
+        let inputs = rwkv_inputs(t_len, d);
+        check(&inputs, &|t, v| {
+            let p = RwkvVars::from_slice(&v[1..]);
+            let out = rwkv_block(t, v[0], &p);
+            let w = t.leaf(t_len, d, values(t_len * d, 145));
+            let prod = t.mul(out, w);
+            t.sum(prod)
+        });
+    }
+
+    #[test]
+    fn rwkv_block_matches_the_model_crate() {
+        use tpt_llm_core::{Matrix, Module};
+        use tpt_llm_model::RwkvBlock;
+        use tpt_llm_rt::SplitMix64;
+
+        const T: usize = 6;
+        const D: usize = 3;
+        let mut rng = SplitMix64::new(33);
+        let blk: RwkvBlock<D> = RwkvBlock::init(&mut rng);
+        let flat = |rows: &[[f32; D]]| -> Vec<f32> { rows.iter().flatten().copied().collect() };
+        let x: Vec<[f32; D]> = (0..T)
+            .map(|t| {
+                let mut row = [0.0f32; D];
+                for (d, v) in row.iter_mut().enumerate() {
+                    *v = libm::cosf((t * D + d) as f32 * 0.9) * 0.7;
+                }
+                row
+            })
+            .collect();
+
+        let mut tape = Tape::new();
+        let xv = tape.leaf(T, D, flat(&x));
+        let mut leaves = vec![xv];
+        leaves.push(tape.leaf(1, D, blk.ln1.gain.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.ln2.gain.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.mix_k.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.mix_v.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.mix_r.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.decay.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.first.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.cmix_k.to_vec()));
+        leaves.push(tape.leaf(1, D, blk.cmix_r.to_vec()));
+        let lins = [
+            &blk.wk, &blk.wv, &blk.wr, &blk.wo, &blk.ck, &blk.cv, &blk.cr,
+        ];
+        for l in lins {
+            leaves.push(tape.leaf(D, D, flat(&l.weight.0)));
+            leaves.push(tape.leaf(1, D, l.bias.to_vec()));
+        }
+        let p = RwkvVars::from_slice(&leaves[1..]);
+        let out = rwkv_block(&mut tape, xv, &p);
 
         let expected: Matrix<f32, T, D> = blk.forward(&Matrix(x.clone().try_into().unwrap()));
         for (t, row) in expected.0.iter().enumerate() {
