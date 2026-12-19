@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["llm", "cli", "training", "pretraining", "orchestrator"]
+categories = ["command-line-utilities", "science"]
 
 [features]
 # Matrix products on the GPU (tpt-llm-gpu, CUDA loaded at runtime).
