@@ -13,6 +13,12 @@ tpt-llm-core = { workspace = true }
 tpt-llm-rt = { workspace = true }
 libm = "0.2"
 
+# Lowers a block to a TPT-IR graph for the tpt-crucible backend (std only).
+tpt-crucible-common = { git = "https://github.com/tpt-solutions/tpt-crucible", version = "0.1.0", optional = true }
+
+[features]
+crucible = ["dep:tpt-crucible-common"]
+
 [dev-dependencies]
 trybuild = "1"
 

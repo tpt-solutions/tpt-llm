@@ -14,6 +14,9 @@
 
 extern crate alloc;
 
+#[cfg(feature = "crucible")]
+pub mod crucible;
+
 use tpt_llm_core::adapters::{BackendError, MatmulBackend};
 use tpt_llm_core::{Matrix, Module};
 use tpt_llm_rt::Rng;
