@@ -43,7 +43,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `tpt-llm-data`: exact dedup
 - [x] `tpt-llm-data`: MinHash/LSH fuzzy dedup via tpt-math SIMD — scalar; SIMD via tpt-math not wired.
 - [x] `tpt-llm-token`: BPE — train, encode, decode; merges never cross word boundaries.
-- [ ] `tpt-llm-token`: Unigram — Viterbi encode and loading. EM training NOT implemented.
+- [x] `tpt-llm-token`: Unigram — Viterbi encode, SentencePiece loading, and hard-EM training with pruning. Hard EM is an approximation of the full EM (forward-backward) used by SentencePiece.
 - [x] `tpt-llm-token`: SentencePiece model loading — ModelProto loading (NORMAL/USER_DEFINED/BYTE pieces).
 - [ ] `tpt-llm-token`: byte-fallback, O(1) streaming memory — byte fallback; memory is bounded by the longest word, not strictly O(1).
 - [ ] tpt-telos proof: byte-fallback invariant — not started.
@@ -75,7 +75,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 
 ## Cross-cutting
 - [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate done. `train` exits 2 (not implemented); `token` subcommands missing.
-- [ ] Benchmarks — not started.
+- [x] Benchmarks — example harnesses (std Instant, no criterion): `tpt-llm-token` and `tpt-llm-data` examples. Run with `--release`. Not yet tracked against a baseline.
 - [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist
 
