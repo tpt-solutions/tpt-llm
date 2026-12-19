@@ -12,11 +12,7 @@ version = 2
 confidence-threshold = 0.9
 allow = [
     "MIT",
-    "Unicode-3.0",
-    "Zlib",
-    "ISC",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
+    "Zlib", # bytemuck is "Zlib OR Apache-2.0 OR MIT"; the MIT arm is used.
 ]
 # tpt-gpu is "MIT OR Apache-2.0 WITH LLVM-exception": MIT is available.
 # Add audited per-crate exceptions below, with a reason.

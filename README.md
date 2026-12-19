@@ -2,7 +2,7 @@
 
 Pure-Rust, zero-copy, verification-first orchestration for LLM pretraining, fine-tuning and inference. Part of TPT Solutions. See `spec.txt` for the design and `TODO.md` for progress.
 
-Status: scaffold only. No functionality yet.
+Status: early. Core traits, optimizers, tokenizers, the shard format, a data pipeline, a transformer block and a simulated cluster work and are tested. Not done: Mamba/RWKV, GPU/crucible lowering, real networking, `train`. See `TODO.md`.
 
 ## Crates
 | Crate | Purpose |

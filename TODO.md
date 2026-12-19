@@ -3,6 +3,7 @@
 Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 
 ## Decisions
+- Ecosystem repos exist on GitHub: tpt-gpu, tpt-crucible, tpt-archon, tpt-anima (github.com/tpt-solutions/*) and tpt-tessera (github.com/tpt-labs/tpt-tessera). None is on crates.io. Adapters stay trait-only until their APIs are reviewed; git deps need allow-git entries in deny.toml.
 - Licence: `MIT OR Apache-2.0`, TPT Solutions. No Apache-only dependencies (cargo-deny enforced).
 - No Parquet/Arrow support: Apache-only `arrow`/`parquet` are banned and the training path uses flat token shards (`tpt-llm-shard`). Raw corpora are converted to shards outside this repo.
 - tpt-anima: licence is being changed to `MIT OR Apache-2.0` (README currently says Apache-2.0 only). `tpt-llm-rt` stays as a thin no_std runtime trait layer, with tpt-anima as an adapter target. Anima is an agent/MCP stack, so it is not assumed to provide tensor runtime features.
@@ -17,64 +18,64 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `cargo deny check licenses bans sources` passes
 - [x] no_std crates build for thumbv6m-none-eabi
 - [ ] `git init`, first commit, create GitHub repo tpt-solutions/tpt-llm
-- [ ] Run `cargo deny check advisories` (needs advisory DB / network)
-- [ ] Drop unused `Zlib` allowance if still unmatched after deps land
-- [ ] Remove `missing_docs` warnings as crates fill in
+- [x] Run `cargo deny check advisories` (needs advisory DB / network)
+- [x] Drop unused `Zlib` allowance if still unmatched after deps land — Unicode-3.0, ISC, BSD-2/3 dropped (unmatched). Zlib kept: bytemuck's MIT arm is used, but Zlib is a matched license.
+- [x] Remove `missing_docs` warnings as crates fill in — no missing_docs warnings in current build.
 
 ## Phase 1: Foundation (wk 1-2)
-- [ ] `tpt-llm-core`: `Tensor`, `Module<ShapeIn, ShapeOut>`, `Optimizer<Parameters>`
-- [ ] `tpt-llm-core`: `ZeroCopyStream<Item = TokenBatch>`, `StreamingTokenizer`, `DistributedContext`
-- [ ] Const-generic shape types; compile-fail tests (trybuild)
-- [ ] Add `tpt-math` and `tpt-telos` deps; re-run cargo-deny
-- [ ] Adapter traits: tpt-crucible, tpt-gpu, tpt-tessera, tpt-archon
-- [ ] `tpt-llm-rt`: no_std runtime abstraction (alloc/clock/rng/io traits)
+- [x] `tpt-llm-core`: `Tensor`, `Module<ShapeIn, ShapeOut>`, `Optimizer<Parameters>` — Matrix<T,R,C> and the Tensor/Module/Optimizer traits.
+- [x] `tpt-llm-core`: `ZeroCopyStream<Item = TokenBatch>`, `StreamingTokenizer`, `DistributedContext`
+- [x] Const-generic shape types; compile-fail tests (trybuild) — trybuild compile-fail cases in tpt-llm-model/tests/ui.
+- [ ] Add `tpt-math` and `tpt-telos` deps; re-run cargo-deny — not added yet. Both are on crates.io (MIT OR Apache-2.0). tpt-telos's z3 feature is C-based and must stay off.
+- [ ] Adapter traits: tpt-crucible, tpt-gpu, tpt-tessera, tpt-archon — traits defined in tpt-llm-core::adapters; no implementations yet.
+- [x] `tpt-llm-rt`: no_std runtime abstraction (alloc/clock/rng/io traits) — Clock, Rng (SplitMix64), ByteIo traits.
 - [ ] Update tpt-anima README/LICENSE files to `MIT OR Apache-2.0` (separate repo, not done here)
-- [ ] Audit tpt-anima for no_std support and tensor-runtime fit, then add the adapter behind a feature flag
+- [ ] Audit tpt-anima for no_std support and tensor-runtime fit, then add the adapter behind a feature flag — tpt-anima is at github.com/tpt-solutions/tpt-anima (MIT/Apache); audit not done.
 
 ## Phase 2: Pipeline (wk 3-6)
-- [ ] `tpt-llm-shard`: format spec (header, magic, version, dtype u16/u32, token array, doc-boundary index)
-- [ ] `tpt-llm-shard`: writer
-- [ ] `tpt-llm-shard`: mmap reader with zero-copy token slices
-- [ ] `tpt-llm-shard`: fuzz the header/index parser
-- [ ] `tpt-llm-data`: ZeroCopyStream implementation
-- [ ] `tpt-llm-data`: shuffling
-- [ ] `tpt-llm-data`: exact dedup
-- [ ] `tpt-llm-data`: MinHash/LSH fuzzy dedup via tpt-math SIMD
-- [ ] `tpt-llm-token`: BPE
-- [ ] `tpt-llm-token`: Unigram
-- [ ] `tpt-llm-token`: SentencePiece model loading
-- [ ] `tpt-llm-token`: byte-fallback, O(1) streaming memory
-- [ ] tpt-telos proof: byte-fallback invariant
-- [ ] tpt-telos proof: no token exceeds context window
+- [x] `tpt-llm-shard`: format spec (header, magic, version, dtype u16/u32, token array, doc-boundary index)
+- [x] `tpt-llm-shard`: writer — ShardWriter; doc index held in memory (8 bytes/doc).
+- [x] `tpt-llm-shard`: mmap reader with zero-copy token slices — memmap2, via MappedShard.
+- [ ] `tpt-llm-shard`: fuzz the header/index parser — deterministic mutation fuzz test; cargo-fuzz not set up (needs nightly).
+- [x] `tpt-llm-data`: ZeroCopyStream implementation
+- [x] `tpt-llm-data`: shuffling
+- [x] `tpt-llm-data`: exact dedup
+- [x] `tpt-llm-data`: MinHash/LSH fuzzy dedup via tpt-math SIMD — scalar; SIMD via tpt-math not wired.
+- [x] `tpt-llm-token`: BPE — train, encode, decode; merges never cross word boundaries.
+- [ ] `tpt-llm-token`: Unigram — Viterbi encode and loading. EM training NOT implemented.
+- [x] `tpt-llm-token`: SentencePiece model loading — ModelProto loading (NORMAL/USER_DEFINED/BYTE pieces).
+- [ ] `tpt-llm-token`: byte-fallback, O(1) streaming memory — byte fallback; memory is bounded by the longest word, not strictly O(1).
+- [ ] tpt-telos proof: byte-fallback invariant — not started.
+- [ ] tpt-telos proof: no token exceeds context window — not started.
 - [ ] Milestone: stream 100GB deduplicated text, zero OOM
 
 ## Phase 3: Math and execution (wk 7-10)
-- [ ] `tpt-llm-opt`: AdamW
-- [ ] `tpt-llm-opt`: Lion
-- [ ] `tpt-llm-opt`: Sophia
-- [ ] `tpt-llm-opt`: Muon
-- [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement
-- [ ] tpt-telos proofs: update rules match paper specs
-- [ ] `tpt-llm-model`: Transformer block with compile-time shape checks
+- [x] `tpt-llm-opt`: AdamW
+- [x] `tpt-llm-opt`: Lion
+- [x] `tpt-llm-opt`: Sophia
+- [x] `tpt-llm-opt`: Muon — Newton-Schulz, shape-aware via Matrix<R,C>.
+- [ ] Explicit FMA, bf16/fp16/fp8 casting, epsilon placement — FMA and bf16 rounding done; fp16/fp8 casting not done.
+- [ ] tpt-telos proofs: update rules match paper specs — not started.
+- [x] `tpt-llm-model`: Transformer block with compile-time shape checks — Linear, RMSNorm, causal attention, GELU MLP, pre-norm block. Mamba/RWKV/hybrid not done.
 - [ ] `tpt-llm-model`: Mamba, RWKV, Hybrid
-- [ ] Graph lowering to tpt-gpu backend
-- [ ] Graph lowering to tpt-crucible backend
+- [ ] Graph lowering to tpt-gpu backend — not started. tpt-gpu (github.com/tpt-solutions/tpt-gpu) is MIT OR Apache-2.0 WITH LLVM-exception; a git dependency needs an allow-git entry in deny.toml.
+- [ ] Graph lowering to tpt-crucible backend — not started. tpt-crucible is on GitHub; its allow-git entry already exists in deny.toml.
 - [ ] Milestone: train 125M model on one node with verified optimizer steps
 
 ## Phase 4: Scale (wk 11-14)
-- [ ] `tpt-llm-scale`: tpt-tessera integration
-- [ ] Dynamic quorum consensus
-- [ ] Data parallelism
-- [ ] Tensor parallelism
-- [ ] Pipeline parallelism
-- [ ] Node-dropout re-routing without halting training
-- [ ] Fault-injection / simulated cluster harness
-- [ ] Milestone: heterogeneous simulated cluster survives dropouts
+- [ ] `tpt-llm-scale`: tpt-tessera integration — not started. tpt-tessera is at github.com/tpt-labs/tpt-tessera (MIT/Apache); its public trait is a photonics layer, not P2P networking.
+- [x] Dynamic quorum consensus — simulated in-process (tpt-llm-scale), not networked.
+- [x] Data parallelism — simulated.
+- [x] Tensor parallelism — column-split matmul, simulated.
+- [x] Pipeline parallelism — microbatched stage chain, simulated.
+- [x] Node-dropout re-routing without halting training — shards reassigned each step from live membership.
+- [x] Fault-injection / simulated cluster harness — SimCluster + simulate_data_parallel fault plans.
+- [ ] Milestone: heterogeneous simulated cluster survives dropouts — not done: simulation is homogeneous.
 
 ## Cross-cutting
-- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale
-- [ ] Benchmarks
-- [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG
+- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate done. `train` exits 2 (not implemented); `token` subcommands missing.
+- [ ] Benchmarks — not started.
+- [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist
 
 ## Known risks
