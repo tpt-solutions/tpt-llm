@@ -19,8 +19,11 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use tpt_llm_core::adapters::MatmulBackend;
 
 pub mod lm;
 
@@ -118,9 +121,25 @@ struct Node {
 
 /// Records operations and their values. Build the forward pass with the methods
 /// below, then call [`Tape::backward`] on a scalar result.
-#[derive(Clone, Debug, Default)]
+///
+/// Matrix products run on a [`MatmulBackend`] when one is set with
+/// [`Tape::with_backend`], and on the CPU otherwise. If the backend reports an error,
+/// the product is recomputed on the CPU and [`Tape::backend_fallbacks`] is incremented.
+#[derive(Default)]
 pub struct Tape {
     nodes: Vec<Node>,
+    backend: Option<Box<dyn MatmulBackend>>,
+    fallbacks: usize,
+}
+
+impl core::fmt::Debug for Tape {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tape")
+            .field("nodes", &self.nodes.len())
+            .field("backend", &self.backend.is_some())
+            .field("fallbacks", &self.fallbacks)
+            .finish()
+    }
 }
 
 /// Gradients produced by [`Tape::backward`], indexed by [`Var`].
@@ -137,9 +156,23 @@ impl Grads {
 }
 
 impl Tape {
-    /// Creates an empty tape.
+    /// Creates an empty tape that multiplies matrices on the CPU.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty tape whose matrix products run on `backend`.
+    pub fn with_backend(backend: Box<dyn MatmulBackend>) -> Self {
+        Tape {
+            nodes: Vec::new(),
+            backend: Some(backend),
+            fallbacks: 0,
+        }
+    }
+
+    /// Number of matrix products that the backend failed and the CPU recomputed.
+    pub fn backend_fallbacks(&self) -> usize {
+        self.fallbacks
     }
 
     /// Number of recorded nodes.
@@ -194,15 +227,7 @@ impl Tape {
         assert_eq!(k, k2, "matmul inner dimensions differ");
         let av = &self.nodes[a.0].value;
         let bv = &self.nodes[b.0].value;
-        let mut out = vec![0.0f32; m * n];
-        for i in 0..m {
-            for p in 0..k {
-                let x = av[i * k + p];
-                for j in 0..n {
-                    out[i * n + j] += x * bv[p * n + j];
-                }
-            }
-        }
+        let out = gemm(&mut self.backend, &mut self.fallbacks, av, bv, m, k, n);
         self.push(m, n, out, Op::Matmul(a.0, b.0))
     }
 
@@ -593,7 +618,7 @@ impl Tape {
     }
 
     /// Backpropagates from a 1×1 `loss` and returns gradients for every node that affects it.
-    pub fn backward(&self, loss: Var) -> Grads {
+    pub fn backward(&mut self, loss: Var) -> Grads {
         assert_eq!(self.shape(loss), (1, 1), "backward needs a scalar loss");
         let mut grads: Vec<Option<Vec<f32>>> = vec![None; self.nodes.len()];
         grads[loss.0] = Some(vec![1.0]);
@@ -613,26 +638,26 @@ impl Tape {
                     let av = &self.nodes[*a].value;
                     let bv = &self.nodes[*b].value;
                     // dA = dC · Bᵀ, dB = Aᵀ · dC.
-                    let mut da = vec![0.0f32; m * k];
-                    let mut db = vec![0.0f32; k * n];
-                    for i in 0..m {
-                        for p in 0..k {
-                            let mut acc = 0.0f32;
-                            for j in 0..n {
-                                acc += out_grad[i * n + j] * bv[p * n + j];
-                            }
-                            da[i * k + p] = acc;
-                        }
-                    }
-                    for p in 0..k {
-                        for j in 0..n {
-                            let mut acc = 0.0f32;
-                            for i in 0..m {
-                                acc += av[i * k + p] * out_grad[i * n + j];
-                            }
-                            db[p * n + j] = acc;
-                        }
-                    }
+                    let bt = transpose(bv, k, n);
+                    let da = gemm(
+                        &mut self.backend,
+                        &mut self.fallbacks,
+                        &out_grad,
+                        &bt,
+                        m,
+                        n,
+                        k,
+                    );
+                    let at = transpose(av, m, k);
+                    let db = gemm(
+                        &mut self.backend,
+                        &mut self.fallbacks,
+                        &at,
+                        &out_grad,
+                        k,
+                        m,
+                        n,
+                    );
                     accumulate(&mut grads, *a, &da);
                     accumulate(&mut grads, *b, &db);
                 }
@@ -1052,6 +1077,46 @@ fn causal_probs(q: &[f32], k: &[f32], t: usize, d: usize) -> Vec<f32> {
         }
     }
     probs
+}
+
+/// `out[m×n] = a[m×k] · b[k×n]`, on the backend if one is set and succeeds, else on the CPU.
+fn gemm(
+    backend: &mut Option<Box<dyn MatmulBackend>>,
+    fallbacks: &mut usize,
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
+    if let Some(be) = backend.as_mut() {
+        let mut out = vec![0.0f32; m * n];
+        if be.matmul(a, b, &mut out, m, k, n).is_ok() {
+            return out;
+        }
+        *fallbacks += 1;
+    }
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        for p in 0..k {
+            let x = a[i * k + p];
+            for j in 0..n {
+                out[i * n + j] += x * b[p * n + j];
+            }
+        }
+    }
+    out
+}
+
+/// Transpose of a `rows×cols` row-major matrix, as `cols×rows`.
+fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    for i in 0..rows {
+        for j in 0..cols {
+            out[j * rows + i] = x[i * cols + j];
+        }
+    }
+    out
 }
 
 fn zip(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
@@ -1695,7 +1760,7 @@ mod tests {
         };
         let (start, _, _, _) = loss_at(&w1, &w2);
         for _ in 0..200 {
-            let (_, t, params, loss) = loss_at(&w1, &w2);
+            let (_, mut t, params, loss) = loss_at(&w1, &w2);
             let g = t.backward(loss);
             for (p, grad) in w1.iter_mut().zip(g.get(params[0]).unwrap()) {
                 *p -= 0.5 * grad;
@@ -2198,5 +2263,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Counts calls and multiplies on the CPU; optionally fails every call.
+    struct CountingBackend {
+        calls: alloc::rc::Rc<core::cell::Cell<usize>>,
+        fail: bool,
+    }
+
+    impl MatmulBackend for CountingBackend {
+        fn matmul(
+            &mut self,
+            a: &[f32],
+            b: &[f32],
+            out: &mut [f32],
+            m: usize,
+            k: usize,
+            n: usize,
+        ) -> Result<(), tpt_llm_core::adapters::BackendError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail {
+                return Err(tpt_llm_core::adapters::BackendError::ShapeMismatch);
+            }
+            for i in 0..m {
+                for j in 0..n {
+                    out[i * n + j] = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn model_loss(tape: &mut Tape) -> (Var, Vec<Var>) {
+        let x = tape.leaf(3, 4, values(12, 150));
+        let w1 = tape.leaf(4, 5, values(20, 151));
+        let w2 = tape.leaf(5, 2, values(10, 152));
+        let h = tape.matmul(x, w1);
+        let h = tape.gelu(h);
+        let z = tape.matmul(h, w2);
+        (tape.cross_entropy(z, &[0, 1, 1]), vec![w1, w2])
+    }
+
+    #[test]
+    fn backend_products_match_the_cpu_and_are_used() {
+        let mut cpu = Tape::new();
+        let (loss_cpu, params_cpu) = model_loss(&mut cpu);
+        let g_cpu = cpu.backward(loss_cpu);
+
+        let calls = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let mut gpu = Tape::with_backend(alloc::boxed::Box::new(CountingBackend {
+            calls: calls.clone(),
+            fail: false,
+        }));
+        let (loss_gpu, params_gpu) = model_loss(&mut gpu);
+        assert!((cpu.scalar(loss_cpu) - gpu.scalar(loss_gpu)).abs() < 1e-6);
+        let g_gpu = gpu.backward(loss_gpu);
+
+        // Two forward products plus four in backward (dA and dB for each).
+        assert_eq!(calls.get(), 6);
+        assert_eq!(gpu.backend_fallbacks(), 0);
+        for (pc, pg) in params_cpu.iter().zip(&params_gpu) {
+            let a = g_cpu.get(*pc).unwrap();
+            let b = g_gpu.get(*pg).unwrap();
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn failing_backend_falls_back_to_cpu() {
+        let calls = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let mut tape = Tape::with_backend(alloc::boxed::Box::new(CountingBackend {
+            calls: calls.clone(),
+            fail: true,
+        }));
+        let (loss, params) = model_loss(&mut tape);
+        let mut cpu = Tape::new();
+        let (loss_cpu, _) = model_loss(&mut cpu);
+        assert!((tape.scalar(loss) - cpu.scalar(loss_cpu)).abs() < 1e-6);
+        let grads = tape.backward(loss);
+        assert!(grads.get(params[0]).is_some());
+        assert_eq!(tape.backend_fallbacks(), calls.get());
+        assert!(tape.backend_fallbacks() > 0);
     }
 }
