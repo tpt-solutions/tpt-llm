@@ -317,6 +317,121 @@ impl Unigram {
     }
 }
 
+/// Converts a raw pre-token to the form the tokenizer encodes: in SentencePiece mode the
+/// leading space becomes [`SP_SPACE`].
+fn word_form(w: &[u8], sentencepiece: bool) -> Vec<u8> {
+    if !sentencepiece {
+        return w.to_vec();
+    }
+    let mut out = Vec::with_capacity(w.len() + 2);
+    out.extend_from_slice(SP_SPACE.as_bytes());
+    if w.first() == Some(&b' ') {
+        out.extend_from_slice(&w[1..]);
+    } else {
+        out.extend_from_slice(w);
+    }
+    out
+}
+
+impl Unigram {
+    /// Viterbi segmentation of `word` into token IDs.
+    fn segment(&self, word: &[u8]) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.encode_word(word, &mut |id| ids.push(id));
+        ids
+    }
+
+    /// Learns a Unigram vocabulary from `corpus` by hard EM. `vocab_size` is the number
+    /// of learned pieces; the 256 byte-fallback tokens are added on top.
+    ///
+    /// Seeds with the most frequent substrings up to `max_piece_len` bytes. Each
+    /// iteration segments every word with the current scores (E-step), then sets each
+    /// piece's score to the log of its usage share (M-step). Pieces that are rarely used
+    /// are pruned to reach `vocab_size`. Single-byte pieces are never pruned, so byte
+    /// fallback is kept.
+    pub fn train(
+        corpus: &[&str],
+        vocab_size: usize,
+        max_piece_len: usize,
+        sentencepiece: bool,
+        iterations: usize,
+    ) -> Unigram {
+        let max_len = max_piece_len.max(1);
+        let mut words: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for text in corpus {
+            for_each_word(text.as_bytes(), |w| {
+                *words.entry(word_form(w, sentencepiece)).or_insert(0) += 1;
+            });
+        }
+
+        // Seed: every substring up to max_len, weighted by occurrences.
+        let mut seed: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (w, &c) in &words {
+            for start in 0..w.len() {
+                let end_max = (start + max_len).min(w.len());
+                for end in start + 1..=end_max {
+                    *seed.entry(w[start..end].to_vec()).or_insert(0) += c;
+                }
+            }
+        }
+        let mut ranked: Vec<(Vec<u8>, u64)> = seed.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate((vocab_size * 4).max(BYTE_TOKENS));
+
+        // Initial scores: log relative frequency of each seed piece.
+        let total: u64 = ranked.iter().map(|p| p.1).sum::<u64>().max(1);
+        let mut pieces: Vec<(Vec<u8>, f32)> = ranked
+            .iter()
+            .map(|(bytes, c)| (bytes.clone(), libm::logf(*c as f32 / total as f32)))
+            .collect();
+        let mut model = Unigram::new(pieces.clone(), sentencepiece);
+
+        for _ in 0..iterations {
+            // E-step: count how often each piece is used by the best segmentation.
+            let mut usage = alloc::vec![0u64; model.pieces.len()];
+            for (w, &c) in &words {
+                for id in model.segment(w) {
+                    usage[id as usize] += c;
+                }
+            }
+            // M-step: keep used pieces (and all single bytes), scored by usage share.
+            let used_total: u64 = usage.iter().sum::<u64>().max(1);
+            let mut next: Vec<(Vec<u8>, f32, u64)> = model
+                .pieces
+                .iter()
+                .enumerate()
+                .filter(|(id, (bytes, _))| usage[*id] > 0 || bytes.len() == 1)
+                .map(|(id, (bytes, _))| {
+                    let u = usage[id].max(1);
+                    (
+                        bytes.clone(),
+                        libm::logf(u as f32 / used_total as f32),
+                        usage[id],
+                    )
+                })
+                .collect();
+            // Prune the least-used multi-byte pieces down to the target size.
+            // `vocab_size` counts learned (multi-byte) pieces; byte fallback is extra.
+            let learned = next.iter().filter(|p| p.0.len() > 1).count();
+            if learned > vocab_size {
+                next.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+                let mut excess = learned - vocab_size;
+                next.retain(|(bytes, _, _)| {
+                    if excess > 0 && bytes.len() > 1 {
+                        excess -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            pieces = next.into_iter().map(|(b, s, _)| (b, s)).collect();
+            model = Unigram::new(pieces.clone(), sentencepiece);
+        }
+        model
+    }
+}
+
 impl StreamingTokenizer for Unigram {
     fn vocab_size(&self) -> usize {
         self.pieces.len()
@@ -508,6 +623,31 @@ mod tests {
         for text in random_texts(7, 300) {
             assert_eq!(uni.decode(&uni.encode(&text)), text);
         }
+    }
+
+    #[test]
+    fn unigram_training_learns_frequent_words() {
+        let corpus = ["low lower lowest low low lower", "low lower low lowest"];
+        let model = Unigram::train(&corpus, 24, 6, true, 4);
+        assert!(
+            model.vocab_size() <= 24 + BYTE_TOKENS,
+            "vocab {}",
+            model.vocab_size()
+        );
+        let text = "low lower lowest";
+        let ids = model.encode(text);
+        assert!(
+            ids.len() < text.len(),
+            "learned pieces should shorten the text: {ids:?}"
+        );
+        assert_eq!(model.decode(&ids), text);
+    }
+
+    #[test]
+    fn unigram_training_keeps_byte_fallback() {
+        let model = Unigram::train(&["abc abc abc"], 8, 3, false, 2);
+        let text = "zé?";
+        assert_eq!(model.decode(&model.encode(text)), text);
     }
 
     #[test]
