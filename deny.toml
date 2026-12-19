@@ -23,6 +23,7 @@ confidence-threshold = 0.9
 allow = [
     "MIT",
     "Zlib", # bytemuck is "Zlib OR Apache-2.0 OR MIT"; the MIT arm is used.
+    "ISC", # libloading (tpt-gpu-primitives, runtime CUDA loading).
     "Unicode-3.0", # unicode-ident (via serde_derive/syn) for the crucible IR dependency.
 ]
 # tpt-gpu is "MIT OR Apache-2.0 WITH LLVM-exception": MIT is available.
@@ -49,6 +50,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+    "https://github.com/tpt-solutions/tpt-gpu",
     "https://github.com/tpt-solutions/tpt-crucible",
     "https://github.com/tpt-solutions/tpt-anima",
 ]

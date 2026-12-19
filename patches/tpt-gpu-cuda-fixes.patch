@@ -1,0 +1,52 @@
+--- a/crates/tpt-gpu-primitives/src/vendor/mod.rs
++++ b/crates/tpt-gpu-primitives/src/vendor/mod.rs
+@@ -3,8 +3,9 @@
+ //! Provides dispatch to vendor-optimized libraries (cuBLAS, ROCm, Metal)
+ //! with automatic fallback to TPTIR kernels.
+ 
+-pub mod cuda;
++#[macro_use]
+ pub mod dynlink;
++pub mod cuda;
+ pub mod metal;
+ pub mod rocm;
+ 
+--- a/crates/tpt-gpu-primitives/src/vendor/cuda.rs
++++ b/crates/tpt-gpu-primitives/src/vendor/cuda.rs
+@@ -209,9 +209,18 @@
+         if unsafe { cu_device_get(&mut device, ordinal) } != CUDA_SUCCESS {
+             return Err(TptpError::vendor_unavailable("cuDeviceGet failed"));
+         }
++        // Use the device's primary context: cuBLAS is initialized against the runtime's
++        // primary context, and a separately created context makes cublasCreate fail.
++        let prim_retain: unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult =
++            unsafe { *lib_cuda.get(sym!("cuDevicePrimaryCtxRetain"))? };
++        let ctx_set: unsafe extern "C" fn(CUcontext) -> CUresult =
++            unsafe { *lib_cuda.get(sym!("cuCtxSetCurrent"))? };
++        let _ = cu_ctx_create;
+         let mut ctx: CUcontext = std::ptr::null_mut();
+-        if unsafe { cu_ctx_create(&mut ctx, 0, device) } != CUDA_SUCCESS {
+-            return Err(TptpError::vendor_unavailable("cuCtxCreate failed"));
++        if unsafe { prim_retain(&mut ctx, device) } != CUDA_SUCCESS
++            || unsafe { ctx_set(ctx) } != CUDA_SUCCESS
++        {
++            return Err(TptpError::vendor_unavailable("primary context setup failed"));
+         }
+ 
+         // Query device name.
+@@ -393,12 +402,12 @@
+                     m as i32,
+                     k as i32,
+                     &alpha,
+-                    host_b.as_ptr(),
++                    d_b as usize as *const f32,
+                     ldb,
+-                    host_a.as_ptr(),
++                    d_a as usize as *const f32,
+                     lda,
+                     &beta,
+-                    host_c.as_mut_ptr(),
++                    d_c as usize as *mut f32,
+                     ldc,
+                 )
+             };

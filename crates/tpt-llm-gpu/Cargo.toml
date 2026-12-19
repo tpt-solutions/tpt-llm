@@ -1,0 +1,20 @@
+[package]
+name = "tpt-llm-gpu"
+description = "GPU matmul backend for tpt-llm, routed through tpt-gpu-primitives (CUDA loaded at runtime)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# Needs the upstream CUDA fixes in patches/tpt-gpu-cuda-fixes.patch (see the crate docs).
+cuda = ["tpt-gpu-primitives/cuda"]
+
+[dependencies]
+tpt-llm-core = { workspace = true }
+tpt-gpu-primitives = { git = "https://github.com/tpt-solutions/tpt-gpu", version = "0.1.0" }
+
+[lints]
+workspace = true
