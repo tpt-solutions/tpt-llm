@@ -31,7 +31,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [ ] Adapter traits: tpt-crucible, tpt-gpu, tpt-tessera, tpt-archon — traits defined in tpt-llm-core::adapters; no implementations yet.
 - [x] `tpt-llm-rt`: no_std runtime abstraction (alloc/clock/rng/io traits) — Clock, Rng (SplitMix64), ByteIo traits.
 - [ ] Update tpt-anima README/LICENSE files to `MIT OR Apache-2.0` (separate repo, not done here)
-- [ ] Audit tpt-anima for no_std support and tensor-runtime fit, then add the adapter behind a feature flag — tpt-anima is at github.com/tpt-solutions/tpt-anima (MIT/Apache); audit not done.
+- [x] Audit tpt-anima for no_std support and tensor-runtime fit, then add the adapter behind a feature flag — audited: 0 of 73 source files are `no_std`, and its only backend trait compiles an inference description to bytes and returns a string. It is not a tensor runtime, so no adapter was added. tpt-llm-rt stays the no_std runtime.
 
 ## Phase 2: Pipeline (wk 3-6)
 - [x] `tpt-llm-shard`: format spec (header, magic, version, dtype u16/u32, token array, doc-boundary index)
@@ -71,10 +71,10 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] Pipeline parallelism — microbatched stage chain, simulated.
 - [x] Node-dropout re-routing without halting training — shards reassigned each step from live membership.
 - [x] Fault-injection / simulated cluster harness — SimCluster + simulate_data_parallel fault plans.
-- [ ] Milestone: heterogeneous simulated cluster survives dropouts — not done: simulation is homogeneous.
+- [x] Milestone: heterogeneous simulated cluster survives dropouts — simulated: per-node speeds, a per-step deadline with straggler exclusion, speed-aware shard assignment, and dropouts in the same run (tests in tpt-llm-scale). Still in-process, not networked.
 
 ## Cross-cutting
-- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate done. `train` exits 2 (not implemented); `token` subcommands missing.
+- [ ] CLI (`crates/tpt-llm`): subcommands for data, token, train, scale — shard build, data dedup, scale simulate, token train/encode done. `train` exits 2 (not implemented; needs autodiff).
 - [x] Benchmarks — example harnesses (std Instant, no criterion): `tpt-llm-token` and `tpt-llm-data` examples. Run with `--release`. Not yet tracked against a baseline.
 - [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist

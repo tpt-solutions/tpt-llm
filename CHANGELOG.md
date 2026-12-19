@@ -9,7 +9,9 @@
 - tpt-llm-shard: version 1 format, writer, reader, mmap, checksum, mutation fuzz test.
 - tpt-llm-data: shuffled zero-copy stream, exact dedup, MinHash/LSH dedup.
 - tpt-llm-scale: simulated cluster with quorum, data/tensor/pipeline parallel, fault injection.
-- tpt-llm CLI: shard build, data dedup, scale simulate.
+- tpt-llm CLI: shard build, data dedup, scale simulate, token train/encode.
+- tpt-llm-token: text model format for BPE and Unigram (exact round trip).
+- tpt-llm-scale: heterogeneous cluster simulation with a deadline, straggler exclusion and speed-aware assignment.
 - deny.toml: dropped unmatched license allowances; checks all optional features; documented ignore for RUSTSEC-2025-0141 (bincode, via tpt-crucible-common).
 - tpt-llm-opt: fp16 and FP8 E4M3 rounding functions.
 - tpt-llm-token: Unigram hard-EM training with pruning.
