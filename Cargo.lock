@@ -282,6 +282,8 @@ dependencies = [
 name = "tpt-llm"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "toml",
  "tpt-llm-core",
  "tpt-llm-data",
  "tpt-llm-gpu",

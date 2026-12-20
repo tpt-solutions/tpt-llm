@@ -1,0 +1,67 @@
+# Examples
+
+Runnable starting points. Every command here is run from the repository root.
+
+| Path | What it is |
+|---|---|
+| [quickstart.sh](quickstart.sh), [quickstart.ps1](quickstart.ps1) | End-to-end run: shard, dedup, train, generate, replay. The first run also compiles the release build, which takes a few minutes. |
+| [configs/](configs/) | Training configs: `transformer.toml`, `mamba.toml`, `rwkv.toml`, `mlp.toml`, and `transformer-gpu.toml` (needs `--features gpu`). |
+| [data/sample.txt](data/sample.txt) | 33 short paragraphs of original text for smoke tests. |
+| [fetch-gutenberg.sh](fetch-gutenberg.sh), [fetch-gutenberg.ps1](fetch-gutenberg.ps1) | Download public-domain Project Gutenberg books and write one paragraph per line. |
+| [starter/](starter/) | A standalone project that uses the crates as a library. Copy it out to start your own. |
+
+## Quickstart output
+
+`bash examples/quickstart.sh` prints (abridged; the transformer's training lines are the ones to look at):
+
+```text
+== 1. build a shard (also writes target/quickstart/sample.tok)
+wrote target/quickstart/sample.tpts: 33 docs, vocab 512, dtype U16
+wrote tokenizer target/quickstart/sample.tok
+== 2. deduplicate
+33 docs, exact dedup keeps 33
+minhash dedup keeps 33
+keeping 33 documents (both filters)
+== 3. train from the config file
+training Transformer on 48 sequences, 6 validation sequences, batch 4, ctx 32, vocab 512, 49984 parameters, matmul on CPU
+step      1  train loss 6.3008  val loss 6.2446
+...
+step    150  train loss 0.6689  val loss 11.2532
+train loss 6.3008 -> 0.6689
+validation loss 11.2532 (perplexity 77125.86); uniform guess 6.2383
+wrote manifest target/quickstart/transformer.json
+== 4. sample text from the checkpoint
+The lighthouse n lightin wouin wouit. lightooklastered fortered for onl everyed for toe for to everyed forlow come for the beam and stiand,
+== 5. replay the manifest
+replay matches: 150 steps, parameters 0x77c9b141abfe86b
+```
+
+Three things to know about these numbers:
+
+- **The validation loss rises.** The sample has 33 paragraphs. The model learns them, so training loss falls while validation loss rises. That is what a pipeline check should show on a corpus this small. Quality needs a real corpus.
+- **The sampled text is poor.** Same reason, and only 150 steps. It is still deterministic for a given seed.
+- **Numbers may differ on other machines.** The replay line checks the run against its own manifest on the same machine. Floating-point results can vary between CPUs and compilers, so compare replays on one machine, not across machines.
+
+## Training on a real corpus
+
+The Gutenberg script downloads 13 public-domain novels by default, which gives a few tens of thousands of paragraphs:
+
+```sh
+bash examples/fetch-gutenberg.sh          # or: powershell -File examples/fetch-gutenberg.ps1
+cargo run --release -p tpt-llm -- shard build target/gutenberg/corpus.txt target/gutenberg/corpus.tpts --vocab 2048
+cargo run --release -p tpt-llm -- data dedup target/gutenberg/corpus.tpts --minhash --out target/gutenberg/unique.tpts
+cargo run --release -p tpt-llm -- train --config examples/configs/transformer.toml target/gutenberg/unique.tpts
+```
+
+Override the book list with `IDS="1342 84 ..."` (bash) or `$env:IDS = '1342 84'` (PowerShell). The benchmark in [BENCHMARKS.md](../BENCHMARKS.md) used a 24-book selection whose IDs are not recorded in the repository; the default list here is a different one.
+
+Each config file names the shard as `target/quickstart/sample.tpts`. Pass a shard on the command line, as above, to use another one.
+
+## Starter project
+
+```sh
+cd examples/starter
+cargo run --release
+```
+
+It trains a 2-layer transformer on one short sentence, prints the loss, and continues a prompt greedily. It uses the crates as path dependencies, so it works from inside this repository. To use it elsewhere, replace the paths with versions once the crates are published.

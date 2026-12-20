@@ -2,6 +2,8 @@
 //! (pre-norm transformer, Mamba or RWKV), and an output projection. All parameters live
 //! in one flat vector, so any [`Optimizer<[f32]>`] can update it.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -171,6 +173,55 @@ impl TinyLm {
             }
         }
         Self { config, params }
+    }
+
+    /// Checks that a shape can form a model: at least one layer, heads that divide the
+    /// width (transformer), and a state size of at least one (Mamba).
+    pub fn check_shape(config: &LmConfig) -> Result<(), String> {
+        // Bounds keep a shape read from an untrusted file from asking for unbounded memory.
+        const MAX_WIDTH: usize = 1 << 15;
+        const MAX_VOCAB: usize = 1 << 20;
+        const MAX_LAYERS: usize = 1 << 10;
+        if config.vocab == 0 || config.vocab > MAX_VOCAB {
+            return Err(format!("vocabulary must be between 1 and {MAX_VOCAB}"));
+        }
+        if config.dim == 0
+            || config.dim > MAX_WIDTH
+            || config.hidden > MAX_WIDTH
+            || config.state > MAX_WIDTH
+        {
+            return Err(format!(
+                "dim, hidden and state must be at most {MAX_WIDTH}, and dim at least 1"
+            ));
+        }
+        if config.layers == 0 || config.layers > MAX_LAYERS {
+            return Err(format!("layers must be between 1 and {MAX_LAYERS}"));
+        }
+        if config.arch == Arch::Transformer && (config.heads == 0 || config.dim % config.heads != 0)
+        {
+            return Err("dim must divide into heads".into());
+        }
+        if config.arch == Arch::Mamba && config.state == 0 {
+            return Err("Mamba needs a state size of at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Rebuilds a model from its shape and flat parameter vector, for example from a
+    /// checkpoint. Fails if the shape is invalid or the length does not match it.
+    pub fn from_params(config: LmConfig, params: Vec<f32>) -> Result<Self, String> {
+        Self::check_shape(&config)?;
+        let expected = tensors(&config)
+            .iter()
+            .try_fold(0usize, |acc, (r, c, _)| acc.checked_add(r.checked_mul(*c)?))
+            .ok_or("parameter count overflows")?;
+        if params.len() != expected {
+            return Err(format!(
+                "expected {expected} parameters for this shape, found {}",
+                params.len()
+            ));
+        }
+        Ok(Self { config, params })
     }
 
     /// Model shape.

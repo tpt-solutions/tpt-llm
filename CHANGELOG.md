@@ -1,6 +1,15 @@
 # Changelog
 ## Unreleased
+- tpt-llm CLI: training checkpoints with exact resume (`--checkpoint`, `--resume`), rollback on divergence with a halved learning rate (`--spike`, `--max-rollbacks`), per-step metrics (`--metrics`), run manifests and `replay`, config files (`--config`), `generate` sampling, `token decode`, `check-grad` finite-difference checks, and `help`.
+- tpt-llm CLI: `shard build` and `token train` stream the corpus, training the tokenizer on a sample; they accept JSON Lines and directories (`--format`, `--field`); `shard build` saves its tokenizer next to the shard; `data dedup --out` writes a deduplicated shard and `--show` prints removed documents.
+- tpt-llm-grad: `TinyLm::from_params` and `TinyLm::check_shape`.
+- tpt-llm-opt: AdamW `state` and `load_state` for exact resume.
+- Training windows: long documents are split into overlapping windows instead of being truncated to the first `--ctx` tokens.
+- CLI rejects `--steps 0` and shape flags the chosen `--arch` does not read.
+- Examples: quickstart scripts, training configs, Gutenberg fetch scripts, a starter project, and a Dockerfile.
 - Initial workspace scaffold.
+- tpt-llm CLI: `train` and `data dedup` verify the shard checksum before use; `train` rejects `--steps 0` and shape flags the chosen `--arch` does not use; `shard build --tokenizer` saves the tokenizer.
+- Docs: corrected parameter count and status in the READMEs; crate table lists tpt-llm-grad and tpt-llm-gpu.
 - tpt-llm-core: Matrix, Tensor, Module, Optimizer, ZeroCopyStream, StreamingTokenizer, DistributedContext, adapter traits.
 - tpt-llm-rt: Clock, Rng (SplitMix64), ByteIo.
 - tpt-llm-opt: AdamW, Lion, Sophia, Muon; bf16 rounding.

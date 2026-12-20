@@ -160,6 +160,34 @@ impl AdamW {
     pub fn steps(&self) -> u64 {
         self.step_count
     }
+
+    /// Copies the optimiser state, so a run can be resumed exactly. The f32 master
+    /// copy used with reduced precision is not included.
+    pub fn state(&self) -> AdamWState {
+        AdamWState {
+            steps: self.step_count,
+            m: self.m.clone(),
+            v: self.v.clone(),
+        }
+    }
+
+    /// Restores state taken with [`AdamW::state`]. Hyper-parameters are not part of the state.
+    pub fn load_state(&mut self, state: AdamWState) {
+        self.step_count = state.steps;
+        self.m = state.m;
+        self.v = state.v;
+    }
+}
+
+/// The moments and step count of an [`AdamW`], for saving and restoring a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdamWState {
+    /// Steps taken, which sets the bias correction.
+    pub steps: u64,
+    /// First moments, one per parameter (empty before the first step).
+    pub m: Vec<f32>,
+    /// Second moments, one per parameter (empty before the first step).
+    pub v: Vec<f32>,
 }
 
 impl Optimizer<[f32]> for AdamW {
@@ -470,6 +498,37 @@ mod tests {
     #[test]
     fn adamw_converges() {
         assert!(converge(AdamW::new(0.05, 0.0), 2000) < 1e-2);
+    }
+
+    #[test]
+    fn adamw_state_round_trip_resumes_exactly() {
+        // Gradient of a fixed quadratic, so both runs see the same sequence of gradients.
+        let grad = |p: &[f32]| -> Vec<f32> { p.iter().map(|x| 2.0 * (x - 1.5)).collect() };
+        let mut p_full = vec![0.0f32, 4.0, -3.0];
+        let mut full = AdamW::new(0.05, 0.01);
+        for _ in 0..10 {
+            let g = grad(&p_full);
+            full.step(&mut p_full, &g);
+        }
+
+        let mut p_split = vec![0.0f32, 4.0, -3.0];
+        let mut first = AdamW::new(0.05, 0.01);
+        for _ in 0..4 {
+            let g = grad(&p_split);
+            first.step(&mut p_split, &g);
+        }
+        let saved = first.state();
+        let mut resumed = AdamW::new(0.05, 0.01);
+        resumed.load_state(saved);
+        assert_eq!(resumed.steps(), 4);
+        for _ in 4..10 {
+            let g = grad(&p_split);
+            resumed.step(&mut p_split, &g);
+        }
+        assert_eq!(
+            p_full, p_split,
+            "resumed run must match the uninterrupted run"
+        );
     }
 
     #[test]

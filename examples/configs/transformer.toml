@@ -1,0 +1,22 @@
+# Small causal transformer on the quickstart shard. Note: the sample corpus is tiny, so the
+# model memorises it and validation loss rises after a few dozen steps. That is expected
+# for a pipeline check; use a real corpus (examples/fetch-gutenberg.sh) for quality.
+# Run with:
+#   tpt-llm train --config examples/configs/transformer.toml
+# Paths are relative to the directory you run from. A shard path given on the command
+# line overrides `shard`.
+shard = "target/quickstart/sample.tpts"
+arch = "transformer"
+dim = 32
+hidden = 64
+heads = 4
+layers = 2
+ctx = 32
+batch = 4
+steps = 150
+lr = 0.01
+seed = 1
+checkpoint = "target/quickstart/transformer.ckpt"
+checkpoint_every = 50
+metrics = "target/quickstart/transformer-metrics.csv"
+manifest = "target/quickstart/transformer.json"

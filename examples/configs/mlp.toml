@@ -1,0 +1,7 @@
+# Bigram MLP baseline: the smallest and fastest model, no context window.
+shard = "target/quickstart/sample.tpts"
+arch = "mlp"
+dim = 16
+hidden = 32
+steps = 300
+lr = 0.01

@@ -12,6 +12,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Quickstart smoke test
+        run: bash examples/quickstart.sh
       - name: no_std build
         run: |
           cargo build -p tpt-llm-core -p tpt-llm-token -p tpt-llm-model -p tpt-llm-opt -p tpt-llm-rt -p tpt-llm-grad --target thumbv6m-none-eabi
@@ -22,3 +24,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources advisories
+  windows:
+    # Development happens on Windows, where memory maps and paths behave differently.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace

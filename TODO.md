@@ -79,6 +79,53 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [ ] Docs, CONTRIBUTING, SECURITY, CHANGELOG — README and CHANGELOG updated. CONTRIBUTING/SECURITY were changed outside this session and left alone.
 - [ ] Publishing checklist
 
+## Review backlog (from platform review)
+
+### Bugs and correctness
+- [x] CLI: verify the shard checksum in `train` and `data dedup` (`verify_checksum` is never called from the CLI). Done; tests in `crates/tpt-llm`.
+- [x] CLI: reject `--steps 0` as a usage error (currently exits 0 and prints NaN). Done.
+- [x] CLI: reject flags that do not apply to the chosen `--arch` (e.g. `--heads` with `mlp`), instead of ignoring them. Done.
+- [x] Training: save checkpoints and resume from them. Done: `--checkpoint`, `--resume`; a resumed run matches the uninterrupted run bit for bit (tested).
+- [x] Training: long documents are truncated to `--ctx` tokens; the rest is never trained on. Done: documents are split into overlapping windows.
+- [x] `shard build`: optional `--tokenizer` output so the shard can be decoded and new text encoded the same way. Done (decode command still open, see Features).
+- [x] `data dedup`: write a deduplicated shard, not only counts. Done: `--out`, and `--show N` prints removed documents.
+- [x] Memory: `shard build` and `token train` read the whole corpus into memory. Done: the tokenizer is trained on a sample (`--sample-docs`) and the corpus is streamed. Still open: `train` and `data dedup` load the whole shard.
+- [ ] Publishing: `tpt-llm-gpu` and `tpt-llm-model` depend on git repos (tpt-gpu-primitives, tpt-crucible-common). BLOCKED on upstream: `cargo publish` resolves the declared versions, which are not on crates.io. Needs those crates published first, or the git deps removed from the published manifests. Not fixable in this repo alone.
+
+### Documentation drift
+- [x] `crates/tpt-llm/README.md`: parameter count is wrong. Transformer `--dim 320 --hidden 1280 --heads 4 --layers 6 --ctx 128` is 8,699,008 at vocab 2048 (7,714,432 is wrong). Fixed to 8,699,008; the figure is consistent with the 7,635,589 printed at vocab 389 (each extra vocab row adds 641 parameters).
+- [x] Root `README.md`: `train` is not MLP-only; crate table omits `tpt-llm-grad` and `tpt-llm-gpu`. Fixed.
+- [x] `spec.txt`: still describes Parquet/Arrow via tpt-archon and says "no CUDA bindings". Done: a status note at the top, and each superseded line is marked.
+- [x] `CONTRIBUTING.md`: "do not open pull requests" blocked outside contributors. Done: pull requests are accepted, with the CI checks listed (recommended option; revert if you want issues only).
+- [x] `SECURITY.md` is missing (listed as done under Docs above). Done: private reporting via GitHub, and what is in scope.
+- [x] GPU path: document how to apply `patches/tpt-gpu-cuda-fixes.patch` so it can be reproduced. Done. Checked: the patch applies cleanly at tpt-gpu 849117b, and `cargo check -p tpt-gpu-primitives --features cuda` passes on the patched tree. Not run on a GPU here.
+- [ ] Mamba and RWKV are implemented in both `tpt-llm-model` and `tpt-llm-grad`, kept in sync by a 1e-4 test. Consolidate to one implementation. DEFERRED: `tpt-llm-model` uses typed const-generic matrices and is no_std; `tpt-llm-grad` works on flat vectors and is also no_std. Merging them needs a design for one typed API over both, so it is not a quick change. The cross-check test keeps them in step meanwhile.
+
+### Features
+- [x] `generate` command (sampling from a checkpoint) and a `decode` command using the saved tokenizer. Done: `generate` and `token decode`.
+- [x] Shard input from JSONL or a directory, not only one document per line. Done: `--format lines|jsonl`, `--field`, and directories.
+- [x] Config file (`tpt-llm.toml`) for reproducible runs. Done: `train --config run.toml`; command-line flags override it. Examples in `examples/configs/`.
+- [x] Per-step metrics written to CSV or JSON. Done as CSV: `--metrics`.
+- [x] Run manifest (config, seed, shard checksum, tokenizer hash, git commit) and a `replay` command that checks the loss curve matches. Done: `--manifest` and `replay`, which checks the final losses, step count, rollbacks, a hash of the weights and the shard checksum. Not included: a tokenizer hash, because `train` does not read a tokenizer. Replay checks the weights, which is stricter than the loss curve.
+- [x] Numerical health monitor: grad norm, NaN/Inf and loss-spike detection, with rollback to the last good checkpoint. Done for NaN/Inf and loss spikes, with rollback to recent in-memory states (not to disk checkpoints) and a halved learning rate. NOT done: gradient-norm monitoring (the optimiser step does not expose the norm yet).
+- [x] `check-grad` command: finite-difference gradient checks on a user's own config. Done: `tpt-llm check-grad`.
+- [x] Dedup report that shows sample removed documents and why. Done: `data dedup --show N`, with the reason for each.
+
+### Adoption
+- [x] `examples/` directory with runnable configs (CPU smoke test, small transformer, Mamba, GPU) and expected output. Done: configs for each architecture and a GPU config (not run here), with quickstart output in examples/README.md.
+- [x] Reproducible data script for the Project Gutenberg corpus used in BENCHMARKS.md. Done as `examples/fetch-gutenberg.{sh,ps1}` (13 books by default). The 24-book list used for the benchmark is not recorded in the repo, so the benchmark is not exactly reproducible yet.
+- [x] Quickstart scripts for Windows (PowerShell) and Linux (shell): generate corpus, build shard, train briefly, print result. Done: `examples/quickstart.{sh,ps1}`. The corpus is committed, not generated.
+- [x] Starter project template (`cargo generate`) for using the crates as libraries. Done as `examples/starter/`, a standalone project with path dependencies. Not a `cargo generate` template yet, and it needs the crates published to be used outside this repo.
+- [ ] Prebuilt binaries on GitHub Releases; `cargo install` once git deps are gated. Partly done: `.github/workflows/release.yml` builds and attaches archives for tags `v*`. NOT run yet (no tag pushed). `cargo install` is BLOCKED on the git dependencies (see Publishing).
+- [x] Dockerfile or devcontainer. Done: `Dockerfile`, built and run here (`tpt-llm help`, `shard build`, `train` through a mounted volume).
+- [x] README quickstart with copy-paste commands and real expected output. Done: root README and `examples/README.md`.
+
+### Automation
+- [x] CI matrix: add `windows-latest` (development is on Windows; mmap and paths differ). Done: a `windows` job runs `cargo test --workspace`. The same tests pass on this machine; the GitHub run is not seen yet.
+- [x] CI smoke test that runs the quickstart through the binary. Done: the Ubuntu job runs `examples/quickstart.sh`. `tests/cli.rs` also runs the quickstart flow through the library entry point on every platform.
+- [ ] Generate README/BENCHMARKS parameter and timing tables from actual `train` and benchmark output. Partly done: a test fails if the documented parameter count drifts (`readme_parameter_count_matches_the_model`). Timing tables are still written by hand.
+- [x] Release automation (release-plz or similar) and Dependabot for cargo. Done: tag-triggered release workflow (not run yet) and Dependabot for cargo and GitHub Actions. release-plz was not added.
+
 ## Known risks
 - no_std applies to core/token/model/opt/rt only. data, shard, scale and the CLI need std (mmap, networking).
 - Formal proofs depend on tpt-telos maturity. Treat as stretch until verified feasible.

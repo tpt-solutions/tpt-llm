@@ -1,0 +1,738 @@
+//! `tpt-llm train`: MLP and `TinyLm` training, with checkpoints, resume, rollback on
+//! divergence, per-step metrics and run manifests.
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use tpt_llm_grad::lm::{Arch, LmConfig, TinyLm};
+use tpt_llm_grad::Tape;
+use tpt_llm_opt::AdamW;
+use tpt_llm_rt::SplitMix64;
+use tpt_llm_shard::mmap::MappedShard;
+
+use crate::checkpoint::Checkpoint;
+use crate::config;
+use crate::manifest::{self, Recorded};
+use crate::{flag_str, ok, split_flags, usage_error, usage_out, value, CliResult, Output};
+
+/// Flags that take a value, for `train`.
+pub const VALUED: &[&str] = &[
+    "--steps",
+    "--dim",
+    "--hidden",
+    "--lr",
+    "--seed",
+    "--arch",
+    "--heads",
+    "--ctx",
+    "--layers",
+    "--state",
+    "--val-frac",
+    "--batch",
+    "--checkpoint",
+    "--checkpoint-every",
+    "--resume",
+    "--metrics",
+    "--manifest",
+    "--spike",
+    "--max-rollbacks",
+];
+
+/// Flags that take no value, for `train`.
+pub const BARE: &[&str] = &["--gpu"];
+
+/// Output flags. Replaying a manifest drops them so it writes nothing.
+pub const SIDE_OUTPUTS: &[&str] = &[
+    "--checkpoint",
+    "--checkpoint-every",
+    "--metrics",
+    "--manifest",
+];
+
+/// Recent training states kept for rollback.
+const HISTORY: usize = 8;
+
+/// Entry point for `tpt-llm train`: expands `--config`, then runs training.
+pub fn train(args: &[String]) -> CliResult {
+    let merged = match config::expand(args, VALUED, BARE) {
+        Ok(a) => a,
+        Err(e) => return usage_error(&e),
+    };
+    let (out, _) = dispatch(&merged)?;
+    Ok(out)
+}
+
+/// Runs training on already-expanded arguments. Returns the output, and for `TinyLm`
+/// runs the record that a manifest holds.
+pub fn dispatch(merged: &[String]) -> Result<(Output, Option<Recorded>), Box<dyn Error>> {
+    let (pos, kv, flags) = match split_flags(merged, VALUED, BARE) {
+        Ok(v) => v,
+        Err(e) => return Ok((usage_out(&e), None)),
+    };
+    let [path] = pos[..] else {
+        return Ok((usage_out("train needs <shard.tpts>"), None));
+    };
+    let use_gpu = flags.contains(&"--gpu");
+    let arch = flag_str(&kv, "--arch").unwrap_or("mlp");
+    // Flags the chosen architecture never reads. Passing one is an error, not a no-op.
+    let inapplicable: &[&str] = match arch {
+        "mlp" => &[
+            "--heads",
+            "--ctx",
+            "--layers",
+            "--state",
+            "--batch",
+            "--checkpoint",
+            "--checkpoint-every",
+            "--resume",
+            "--metrics",
+            "--manifest",
+            "--spike",
+            "--max-rollbacks",
+        ],
+        "transformer" => &["--state"],
+        "mamba" => &["--heads", "--hidden"],
+        "rwkv" => &["--heads", "--hidden", "--state"],
+        _ => &[],
+    };
+    if let Some(flag) = inapplicable
+        .iter()
+        .find(|f| kv.iter().any(|(k, _)| k == *f))
+    {
+        return Ok((
+            usage_out(&format!("{flag} does not apply to --arch {arch}")),
+            None,
+        ));
+    }
+    match arch {
+        "mlp" if use_gpu => Ok((
+            usage_out("--gpu applies to --arch transformer, mamba or rwkv"),
+            None,
+        )),
+        "mlp" => Ok((train_mlp(path, &kv)?, None)),
+        "transformer" | "mamba" | "rwkv" => train_lm(path, &kv, use_gpu, merged),
+        other => Ok((
+            usage_out(&format!(
+                "unknown --arch {other}; use mlp, transformer, mamba or rwkv"
+            )),
+            None,
+        )),
+    }
+}
+
+/// Removes output flags (checkpoint, metrics, manifest) so a replay writes nothing.
+pub fn strip_side_outputs(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if SIDE_OUTPUTS.contains(&args[i].as_str()) {
+            i += 2;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn arch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Transformer => "transformer",
+        Arch::Mamba => "mamba",
+        Arch::Rwkv => "rwkv",
+    }
+}
+
+/// Parsed `TinyLm` options.
+struct LmArgs {
+    arch: Arch,
+    steps: usize,
+    dim: usize,
+    hidden: usize,
+    heads: usize,
+    ctx: usize,
+    layers: usize,
+    state: usize,
+    lr: f32,
+    seed: u32,
+    val_frac: f32,
+    batch: usize,
+    ckpt_every: usize,
+    spike: f32,
+    max_rollbacks: usize,
+}
+
+fn parse_lm(kv: &[(&str, &str)]) -> Result<LmArgs, String> {
+    let arch = match flag_str(kv, "--arch").unwrap_or("transformer") {
+        "mamba" => Arch::Mamba,
+        "rwkv" => Arch::Rwkv,
+        _ => Arch::Transformer,
+    };
+    let a = LmArgs {
+        arch,
+        steps: value(kv, "--steps", 300usize)?,
+        dim: value(kv, "--dim", 16usize)?,
+        hidden: value(kv, "--hidden", 32usize)?,
+        heads: value(kv, "--heads", 2usize)?,
+        ctx: value(kv, "--ctx", 32usize)?,
+        layers: value(kv, "--layers", 1usize)?,
+        state: value(kv, "--state", 4usize)?,
+        lr: value(kv, "--lr", 0.01f32)?,
+        seed: value(kv, "--seed", 1u32)?,
+        val_frac: parse_val_frac(kv)?,
+        batch: value(kv, "--batch", 1usize)?,
+        ckpt_every: value(kv, "--checkpoint-every", 100usize)?,
+        spike: value(kv, "--spike", 3.0f32)?,
+        max_rollbacks: value(kv, "--max-rollbacks", 3usize)?,
+    };
+    if a.steps == 0 {
+        return Err("--steps must be at least 1".into());
+    }
+    if a.ctx == 0 {
+        return Err("--ctx must be at least 1".into());
+    }
+    if a.layers == 0 {
+        return Err("--layers must be at least 1".into());
+    }
+    if a.arch == Arch::Transformer && (a.heads == 0 || a.dim % a.heads != 0) {
+        return Err("--dim must be divisible by --heads".into());
+    }
+    if a.arch == Arch::Mamba && a.state == 0 {
+        return Err("--state must be at least 1".into());
+    }
+    if a.batch == 0 {
+        return Err("--batch must be at least 1".into());
+    }
+    if a.ckpt_every == 0 {
+        return Err("--checkpoint-every must be at least 1".into());
+    }
+    if a.spike.is_nan() || a.spike <= 1.0 {
+        return Err("--spike must be greater than 1".into());
+    }
+    Ok(a)
+}
+
+/// Checks that explicit shape flags agree with a checkpoint being resumed.
+fn check_resume(kv: &[(&str, &str)], ck: &Checkpoint) -> Result<(), String> {
+    let c = ck.config;
+    if let Some(a) = flag_str(kv, "--arch") {
+        if a != arch_name(c.arch) {
+            return Err(format!(
+                "--arch {a} does not match the checkpoint ({})",
+                arch_name(c.arch)
+            ));
+        }
+    }
+    let fields = [
+        ("--dim", c.dim),
+        ("--hidden", c.hidden),
+        ("--heads", c.heads),
+        ("--layers", c.layers),
+        ("--state", c.state),
+        ("--ctx", ck.ctx),
+    ];
+    for (flag, actual) in fields {
+        if let Some(v) = flag_str(kv, flag) {
+            let x: usize = v.parse().map_err(|_| format!("{flag} expects a number"))?;
+            if x != actual {
+                return Err(format!(
+                    "{flag} {x} does not match the checkpoint ({actual})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Smallest rise, in nats, that counts as a spike. Without it, a model that has memorised
+/// a small corpus (loss near zero) would roll back on ordinary batch-to-batch noise.
+const MIN_RISE: f32 = 1.0;
+
+/// Whether a smoothed loss is acceptable. A non-finite loss always fails. A loss counts as a
+/// spike when it is both above `spike` times `baseline` and at least `MIN_RISE` above it.
+/// `baseline` is the lowest smoothed loss seen so far. Comparing with the lowest value,
+/// rather than the current average, stops a slow divergence from raising its own threshold.
+pub fn healthy(loss: f32, baseline: Option<f32>, spike: f32) -> bool {
+    if !loss.is_finite() {
+        return false;
+    }
+    match baseline {
+        Some(b) => !(loss > spike * b && loss > b + MIN_RISE),
+        None => true,
+    }
+}
+
+/// Trains the bigram MLP on a shard. Validation loss is over the held-out documents.
+fn train_mlp(path: &str, kv: &[(&str, &str)]) -> CliResult {
+    let parsed = (|| -> Result<_, String> {
+        Ok((
+            value(kv, "--steps", 300usize)?,
+            value(kv, "--dim", 16usize)?,
+            value(kv, "--hidden", 32usize)?,
+            value(kv, "--lr", 0.01f32)?,
+            value(kv, "--seed", 1u64)?,
+            parse_val_frac(kv)?,
+        ))
+    })();
+    let (steps, dim, hidden, lr, seed, val_frac) = match parsed {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    if steps == 0 {
+        return usage_error("--steps must be at least 1");
+    }
+
+    let docs = read_docs(path)?;
+    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+    let (train_docs, val_docs) = match split_docs(docs, val_frac) {
+        Ok(v) => v,
+        Err(e) => return usage_error(&e),
+    };
+    let pairs = tpt_llm_model::train::pairs_from_docs(train_docs.iter().map(Vec::as_slice));
+    if pairs.is_empty() {
+        return usage_error("training split has no adjacent token pairs");
+    }
+    let val_pairs = tpt_llm_model::train::pairs_from_docs(val_docs.iter().map(Vec::as_slice));
+
+    let mut rng = SplitMix64::new(seed);
+    let mut model = tpt_llm_model::train::BigramMlp::init(vocab, dim, hidden, &mut rng);
+    let mut opt = AdamW::new(lr, 0.0);
+    let mut report = format!(
+        "training mlp on {} pairs, {} validation pairs, vocab {vocab}, {} parameters\n",
+        pairs.len(),
+        val_pairs.len(),
+        model.num_params()
+    );
+    let every = (steps / 10).max(1);
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    let mut val = None;
+    for step in 0..steps {
+        last = model.train_step(&mut opt, &pairs);
+        if step == 0 {
+            first = last;
+        }
+        if step % every == 0 || step + 1 == steps {
+            let _ = write!(report, "step {step:>6}  train loss {last:.4}");
+            if !val_pairs.is_empty() {
+                let v = model.loss_and_grad(&val_pairs, None);
+                let _ = write!(report, "  val loss {v:.4}");
+                val = Some(v);
+            }
+            report.push('\n');
+        }
+    }
+    write_summary(&mut report, first, last, val, vocab);
+    ok(report)
+}
+
+/// Trains `TinyLm` on a shard. Each optimiser step averages the gradient over `--batch`
+/// windows of `--ctx + 1` tokens. A step whose loss is non-finite, or spikes, is undone:
+/// the last snapshot is restored, the learning rate is halved, and training continues,
+/// up to `--max-rollbacks` times.
+fn train_lm(
+    path: &str,
+    kv: &[(&str, &str)],
+    use_gpu: bool,
+    merged: &[String],
+) -> Result<(Output, Option<Recorded>), Box<dyn Error>> {
+    let lm = match parse_lm(kv) {
+        Ok(v) => v,
+        Err(e) => return Ok((usage_out(&e), None)),
+    };
+    let backend = match make_backend(use_gpu) {
+        Ok(b) => b,
+        Err(e) => return Ok((usage_out(&e), None)),
+    };
+    let side_checkpoint = flag_str(kv, "--checkpoint").map(Path::new);
+    let side_metrics = flag_str(kv, "--metrics").map(Path::new);
+    let side_manifest = flag_str(kv, "--manifest").map(Path::new);
+    let shard_checksum = manifest::shard_checksum(path)?;
+
+    let docs = read_docs(path)?;
+    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+    let (train_docs, val_docs) = match split_docs(docs, lm.val_frac) {
+        Ok(v) => v,
+        Err(e) => return Ok((usage_out(&e), None)),
+    };
+
+    let resume = match flag_str(kv, "--resume") {
+        Some(p) => Some(Checkpoint::load(Path::new(p))?),
+        None => None,
+    };
+    let (config, ctx) = match &resume {
+        Some(ck) => {
+            if let Err(e) = check_resume(kv, ck) {
+                return Ok((usage_out(&e), None));
+            }
+            if (ck.steps_done as usize) >= lm.steps {
+                return Ok((
+                    usage_out(&format!(
+                        "the checkpoint is already at step {}; --steps must be larger",
+                        ck.steps_done
+                    )),
+                    None,
+                ));
+            }
+            if ck.config.vocab != vocab {
+                return Ok((
+                    usage_out(&format!(
+                        "shard vocab {vocab} does not match the checkpoint ({})",
+                        ck.config.vocab
+                    )),
+                    None,
+                ));
+            }
+            (ck.config, ck.ctx)
+        }
+        None => {
+            let fresh = LmConfig {
+                vocab,
+                dim: lm.dim,
+                heads: lm.heads,
+                hidden: lm.hidden,
+                state: lm.state,
+                layers: lm.layers,
+                arch: lm.arch,
+            };
+            if let Err(e) = TinyLm::check_shape(&fresh) {
+                return Ok((usage_out(&e), None));
+            }
+            (fresh, lm.ctx)
+        }
+    };
+    let train_seqs = to_windows(&train_docs, ctx);
+    let val_seqs = to_windows(&val_docs, ctx);
+    if train_seqs.is_empty() {
+        return Ok((
+            usage_out("training split has no document with at least two tokens"),
+            None,
+        ));
+    }
+
+    let (mut model, mut lr, start, adam_state) = match &resume {
+        Some(ck) => {
+            let lr = if flag_str(kv, "--lr").is_some() {
+                lm.lr
+            } else {
+                ck.lr
+            };
+            (
+                ck.model()?,
+                lr,
+                ck.steps_done as usize,
+                Some(ck.adam.clone()),
+            )
+        }
+        None => (TinyLm::new(config, lm.seed), lm.lr, 0, None),
+    };
+    let mut opt = AdamW::new(lr, 0.0);
+    if let Some(state) = adam_state {
+        opt.load_state(state);
+    }
+    let backend_name = if backend.is_some() { "GPU" } else { "CPU" };
+    let mut tape = match backend {
+        Some(b) => Tape::with_backend(b),
+        None => Tape::new(),
+    };
+    let mut report = format!(
+        "training {:?} on {} sequences, {} validation sequences, batch {}, ctx {ctx}, vocab {vocab}, {} parameters, matmul on {backend_name}\n",
+        config.arch,
+        train_seqs.len(),
+        val_seqs.len(),
+        lm.batch,
+        model.num_params()
+    );
+    if resume.is_some() {
+        let _ = writeln!(report, "resumed from step {start}");
+    }
+    let mut metrics = String::from("step,train_loss,val_loss,lr\n");
+
+    let total = lm.steps;
+    let every = (total / 10).max(1);
+    // Recent states from which steps were taken, newest last. A loss is measured before its
+    // step's update, so a bad update shows up one step late. The first failure in a row
+    // rolls back one state, the second two, and so on, up to `HISTORY` states.
+    let initial = Checkpoint::capture(&model, opt.state(), ctx, start as u64, lr);
+    let mut history: VecDeque<Checkpoint> = VecDeque::with_capacity(HISTORY);
+    let mut consecutive = 0usize;
+    let mut rollbacks = 0usize;
+    let mut step = start;
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    let mut val: Option<f32> = None;
+    let mut ema: Option<f32> = None;
+    let mut best: Option<f32> = None;
+    while step < total {
+        let pairs: Vec<(&[usize], &[usize])> = (0..lm.batch)
+            .map(|j| {
+                let seq = &train_seqs[(step * lm.batch + j) % train_seqs.len()];
+                (&seq[..seq.len() - 1], &seq[1..])
+            })
+            .collect();
+        let before = Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr);
+        let loss = model.train_step_batch(&mut opt, &pairs, &mut tape);
+        // The smoothed loss, not this batch's loss: one hard batch is normal, a trend is not.
+        let candidate = ema.map_or(loss, |e| 0.9 * e + 0.1 * loss);
+        if !healthy(candidate, best, lm.spike) {
+            rollbacks += 1;
+            consecutive += 1;
+            if rollbacks > lm.max_rollbacks {
+                if let Some(p) = side_metrics {
+                    std::fs::write(p, &metrics)?;
+                }
+                return Err(format!(
+                    "training diverged at step {} (loss {loss}) after {} rollbacks",
+                    step + 1,
+                    lm.max_rollbacks
+                )
+                .into());
+            }
+            let failed_at = step + 1;
+            let depth = consecutive.min(history.len());
+            let target = if depth == 0 {
+                initial.clone()
+            } else {
+                let idx = history.len() - depth;
+                let state = history[idx].clone();
+                history.truncate(idx);
+                state
+            };
+            model = target.model()?;
+            opt.load_state(target.adam.clone());
+            lr *= 0.5;
+            opt.lr = lr;
+            step = target.steps_done as usize;
+            // The average restarts from the baseline, so the diverged value does not
+            // trigger again on the next healthy step.
+            ema = best;
+            let line = format!(
+                "rollback: loss {loss} at step {failed_at}; restored step {step}, lr now {lr}"
+            );
+            eprintln!("{line}");
+            let _ = writeln!(report, "{line}");
+            continue;
+        }
+        consecutive = 0;
+        history.push_back(before);
+        if history.len() > HISTORY {
+            history.pop_front();
+        }
+        ema = Some(candidate);
+        // Tracked from the first step, so a divergence during warm-up cannot set the baseline.
+        best = Some(best.map_or(candidate, |b| b.min(candidate)));
+        step += 1;
+        if first.is_nan() {
+            first = loss;
+        }
+        last = loss;
+        let is_log = (step - 1) % every == 0 || step == total;
+        let mut val_here = None;
+        if is_log && !val_seqs.is_empty() {
+            let v = mean_loss(&model, &val_seqs, &mut tape);
+            val = Some(v);
+            val_here = Some(v);
+        }
+        if is_log {
+            let _ = write!(report, "step {step:>6}  train loss {last:.4}");
+            if let Some(v) = val_here {
+                let _ = write!(report, "  val loss {v:.4}");
+            }
+            report.push('\n');
+        }
+        let val_field = val_here.map_or(String::new(), |v| v.to_string());
+        let _ = writeln!(metrics, "{step},{loss},{val_field},{lr}");
+        if step % lm.ckpt_every == 0 || step == total {
+            if let Some(p) = side_checkpoint {
+                Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr).save(p)?;
+            }
+        }
+    }
+
+    if let Some(p) = side_metrics {
+        std::fs::write(p, &metrics)?;
+    }
+    write_summary(&mut report, first, last, val, vocab);
+    if rollbacks > 0 {
+        let _ = writeln!(report, "rollbacks: {rollbacks}");
+    }
+    if use_gpu {
+        let _ = writeln!(
+            report,
+            "matmul fallbacks to CPU: {}",
+            tape.backend_fallbacks()
+        );
+    }
+    let rec = Recorded {
+        steps: total,
+        rollbacks,
+        final_train_bits: last.to_bits(),
+        final_val_bits: val.map(f32::to_bits),
+        params_fnv: manifest::params_fnv(model.params()),
+        shard_checksum,
+    };
+    if let Some(p) = side_manifest {
+        manifest::write(p, merged, &rec)?;
+        let _ = writeln!(report, "wrote manifest {}", p.display());
+    }
+    Ok((ok(report)?, Some(rec)))
+}
+
+/// Splits each document into windows of `ctx + 1` tokens that advance by `ctx`, so every
+/// token after the first is predicted exactly once. Windows shorter than two tokens are
+/// dropped. Long documents are kept whole, rather than truncated to the first window.
+pub fn to_windows(docs: &[Vec<u32>], ctx: usize) -> Vec<Vec<usize>> {
+    assert!(ctx >= 1, "ctx must be at least 1");
+    let mut out = Vec::new();
+    for d in docs {
+        let mut start = 0;
+        while start + 1 < d.len() {
+            let end = (start + ctx + 1).min(d.len());
+            out.push(d[start..end].iter().map(|&t| t as usize).collect());
+            if end == d.len() {
+                break;
+            }
+            start += ctx;
+        }
+    }
+    out
+}
+
+/// Mean per-sequence loss over `seqs`, without updating the model.
+fn mean_loss(model: &TinyLm, seqs: &[Vec<usize>], tape: &mut Tape) -> f32 {
+    let total: f32 = seqs
+        .iter()
+        .map(|seq| {
+            tape.clear();
+            model.loss_with_tape(tape, &seq[..seq.len() - 1], &seq[1..])
+        })
+        .sum();
+    total / seqs.len() as f32
+}
+
+fn write_summary(report: &mut String, first: f32, last: f32, val: Option<f32>, vocab: usize) {
+    let _ = writeln!(report, "train loss {first:.4} -> {last:.4}");
+    if let Some(v) = val {
+        let _ = writeln!(
+            report,
+            "validation loss {v:.4} (perplexity {:.2}); uniform guess {:.4}",
+            v.exp(),
+            (vocab as f32).ln()
+        );
+    }
+}
+
+/// Builds the matrix-product backend for `--gpu`, or `None` for the CPU.
+pub fn make_backend(
+    use_gpu: bool,
+) -> Result<Option<Box<dyn tpt_llm_core::adapters::MatmulBackend>>, String> {
+    if !use_gpu {
+        return Ok(None);
+    }
+    #[cfg(feature = "gpu")]
+    {
+        match tpt_llm_gpu::GpuMatmul::detect() {
+            Some(gpu) => Ok(Some(Box::new(gpu))),
+            None => Err("no GPU with GEMM support was found".into()),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        Err("this build has no GPU support; rebuild tpt-llm with --features gpu".into())
+    }
+}
+
+/// Token IDs of each document.
+pub type Docs = Vec<Vec<u32>>;
+
+/// Token IDs of every document in a shard (checksum verified first).
+pub fn read_docs(path: &str) -> Result<Docs, Box<dyn Error>> {
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    reader.verify_checksum()?;
+    let mut docs = Vec::with_capacity(reader.num_docs());
+    for i in 0..reader.num_docs() {
+        docs.push(reader.doc(i)?.iter().collect());
+    }
+    Ok(docs)
+}
+
+/// Splits documents into training and validation sets. The last `val_frac` of the
+/// documents (at least one when `val_frac > 0` and there are two or more) are validation.
+pub fn split_docs(mut docs: Docs, val_frac: f32) -> Result<(Docs, Docs), String> {
+    let n = docs.len();
+    let mut n_val = (n as f32 * val_frac).round() as usize;
+    if val_frac > 0.0 && n >= 2 {
+        n_val = n_val.max(1);
+    }
+    n_val = n_val.min(n.saturating_sub(1));
+    let val = docs.split_off(n - n_val);
+    Ok((docs, val))
+}
+
+fn parse_val_frac(pairs: &[(&str, &str)]) -> Result<f32, String> {
+    let f = value(pairs, "--val-frac", 0.1f32)?;
+    if (0.0..1.0).contains(&f) {
+        Ok(f)
+    } else {
+        Err("--val-frac must be in [0, 1)".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cover_every_target_once() {
+        let doc: Vec<u32> = (0..5).collect();
+        let windows = to_windows(&[doc], 2);
+        // Targets (positions 1..) across windows must be each of 1..=4 exactly once.
+        let mut targets: Vec<usize> = Vec::new();
+        for w in &windows {
+            targets.extend_from_slice(&w[1..]);
+        }
+        assert_eq!(targets, vec![1, 2, 3, 4]);
+        assert!(windows.iter().all(|w| w.len() <= 3));
+    }
+
+    #[test]
+    fn short_documents_are_dropped() {
+        assert!(to_windows(&[vec![7]], 4).is_empty());
+        assert_eq!(to_windows(&[vec![1, 2]], 4), vec![vec![1, 2]]);
+    }
+
+    #[test]
+    fn divergence_check() {
+        assert!(!healthy(f32::NAN, None, 3.0));
+        assert!(!healthy(f32::INFINITY, Some(2.0), 3.0));
+        assert!(healthy(50.0, None, 3.0), "no baseline yet");
+        assert!(!healthy(10.0, Some(2.0), 3.0));
+        assert!(healthy(5.0, Some(2.0), 3.0));
+        // Near-zero baseline: 0.9 is 4.5x the baseline but only 0.7 nats above it, which is
+        // noise, not divergence. The same ratio at a larger absolute rise is a spike.
+        assert!(healthy(0.9, Some(0.2), 3.0));
+        assert!(!healthy(4.0, Some(0.5), 3.0));
+    }
+
+    #[test]
+    fn slow_divergence_is_caught_against_the_best_loss() {
+        // A loss that climbs step by step is still caught once it passes spike x best.
+        let best = Some(4.0);
+        let climb = [5.0, 7.0, 9.0, 13.0];
+        let caught = climb.iter().position(|&l| !healthy(l, best, 3.0));
+        assert_eq!(caught, Some(3));
+    }
+
+    #[test]
+    fn strip_removes_output_flags_only() {
+        let args: Vec<String> = ["train", "s.tpts", "--checkpoint", "c.ckpt", "--steps", "3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let stripped = strip_side_outputs(&args);
+        assert_eq!(stripped, vec!["train", "s.tpts", "--steps", "3"]);
+    }
+}

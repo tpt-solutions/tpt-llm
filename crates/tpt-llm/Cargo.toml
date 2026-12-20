@@ -27,6 +27,8 @@ tpt-llm-data = { workspace = true }
 tpt-llm-scale = { workspace = true }
 tpt-llm-shard = { workspace = true }
 tpt-llm-token = { workspace = true }
+serde_json = "1"
+toml = "1"
 
 [lints]
 workspace = true

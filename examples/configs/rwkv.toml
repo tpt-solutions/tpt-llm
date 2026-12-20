@@ -1,0 +1,12 @@
+# RWKV-4 stack on the quickstart shard.
+shard = "target/quickstart/sample.tpts"
+arch = "rwkv"
+dim = 32
+layers = 2
+ctx = 32
+batch = 4
+steps = 400
+lr = 0.01
+seed = 1
+checkpoint = "target/quickstart/rwkv.ckpt"
+manifest = "target/quickstart/rwkv.json"

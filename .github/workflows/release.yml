@@ -1,0 +1,32 @@
+# Builds the tpt-llm binary for Linux, Windows and macOS when a version tag (v*) is pushed,
+# and attaches the archives to a GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p tpt-llm
+      - name: Package
+        shell: bash
+        run: |
+          bin=target/release/tpt-llm
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          mkdir dist
+          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE dist/
+          tar -czf "tpt-llm-${{ runner.os }}.tar.gz" -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: tpt-llm-*.tar.gz

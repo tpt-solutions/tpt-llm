@@ -1,0 +1,13 @@
+[package]
+name = "starter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# An empty workspace table makes this project its own workspace, so it can live inside
+# the tpt-llm repository without joining it. Copy the directory out to start a new project.
+[workspace]
+
+[dependencies]
+tpt-llm-grad = { path = "../../crates/tpt-llm-grad" }
+tpt-llm-opt = { path = "../../crates/tpt-llm-opt" }

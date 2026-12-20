@@ -1,3 +1,4 @@
+STATUS NOTE: This is the original design. Where it conflicts with the Decisions in TODO.md (no Parquet or Arrow, tpt-archon and tpt-tessera not adopted, CUDA loaded at runtime through tpt-gpu), the Decisions win. Marked lines are superseded and kept for history.
 tpt-llm: Design Specification, Purpose, and Need
 1. Purpose and Vision
 tpt-llm is a pure-Rust, mathematically verified, zero-copy orchestration layer for Large Language Model (LLM) pretraining, fine-tuning, and inference.
@@ -12,7 +13,7 @@ Licensing and Dependency Bloat: The Rust ML ecosystem (e.g., candle, burn) often
 The tpt-llm Solution: A vertically integrated, pure-Rust stack that treats LLM training not as a scripting exercise, but as a verifiable, zero-copy, distributed systems problem.
 3. Core Design Principles (The Mandates)
 To ensure tpt-llm remains true to the tpt-solutions philosophy, the following constraints are strictly enforced:
-Pure Rust Execution: No C/C++/CUDA bindings via cc or bindgen. All hardware acceleration is routed exclusively through tpt-gpu and tpt-crucible.
+Pure Rust Execution: No C/C++/CUDA bindings via cc or bindgen. All hardware acceleration is routed exclusively through tpt-gpu and tpt-crucible. [Superseded: see the Decisions in TODO.md.]
 Strict MIT Licensing: Zero Apache-only, GPL, or copyleft dependencies. Enforced at the CI level via cargo-deny.
 no_std First: Core traits, math, and tensor abstractions must be #![no_std] compatible, allowing execution in tpt-anima (zero-legacy runtime) or embedded edge environments.
 Verification-First: Core mathematical invariants (optimizer updates, tokenizer byte-fallback, tensor shape rules) must be formally verifiable via tpt-telos.
@@ -22,7 +23,7 @@ tpt-llm is structured as a Cargo workspace. The root tpt-llm acts as the CLI orc
 4.1. tpt-llm-data (Pretraining Data Pipeline)
 Purpose: Zero-copy, high-throughput data loading, shuffling, and deduplication.
 Design:
-Integrates directly with tpt-archon to memory-map Parquet/Arrow files.
+Integrates directly with tpt-archon to memory-map Parquet/Arrow files. [Superseded: see the Decisions in TODO.md.]
 Streams token IDs directly into the training loop with zero intermediate allocations.
 Utilizes tpt-math SIMD primitives for massive-scale exact and fuzzy (MinHash/LSH) deduplication.
 Key Trait: ZeroCopyStream<Item = TokenBatch>
@@ -50,7 +51,7 @@ Key Trait: Optimizer<Parameters>
 4.5. tpt-llm-scale (Distributed Orchestration)
 Purpose: Fault-tolerant, decentralized 3D parallelism (Data, Tensor, Pipeline).
 Design:
-Replaces centralized parameter servers with tpt-tessera's decentralized, ambient peer-to-peer networking.
+Replaces centralized parameter servers with tpt-tessera's decentralized, ambient peer-to-peer networking. [Superseded: see the Decisions in TODO.md.]
 Utilizes dynamic quorum consensus to manage tensor slicing and gradient reduction.
 Fault Tolerance: If a node drops, the quorum dynamically re-routes the tensor slices to surviving nodes without halting the training loop.
 Key Trait: DistributedContext
@@ -59,12 +60,12 @@ tpt-llm does not exist in isolation; it is the apex orchestrator of the tpt-solu
 [ Vertical / Application Layer ]
       tpt-llm (Orchestrator CLI & Integration)
              │
-             ├── tpt-llm-data ──────► tpt-archon (Zero-copy storage)
+             ├── tpt-llm-data ──────► tpt-archon (Zero-copy storage) [Superseded: see the Decisions in TODO.md.]
              ├── tpt-llm-token ─────► tpt-telos (Verification)
              ├── tpt-llm-model ─────► tpt-crucible (HW-agnostic compiler)
              │                        tpt-gpu (GPU execution)
              ├── tpt-llm-opt ───────► tpt-math (Verified numerics)
-             └── tpt-llm-scale ─────► tpt-tessera (P2P ambient compute)
+             └── tpt-llm-scale ─────► tpt-tessera (P2P ambient compute) [Superseded: see the Decisions in TODO.md.]
              │
 [ Runtime Layer ]
              └──────────────────────► tpt-anima (Zero-legacy AI runtime)
@@ -107,11 +108,11 @@ Mitigation Strategy in tpt-llm
 Silent Numerical Divergence
 Optimizers (tpt-llm-opt) use explicit FMA and precision controls via tpt-math. Invariants are proven via tpt-telos.
 OOM during Data Loading
-tpt-llm-data uses tpt-archon for zero-copy mmap. No intermediate buffers are allocated in the hot path.
+tpt-llm-data uses tpt-archon for zero-copy mmap. No intermediate buffers are allocated in the hot path. [Superseded: see the Decisions in TODO.md.]
 Runtime Shape Mismatches
 tpt-llm-model uses Rust's type system to enforce tensor shape invariants at compile time.
 Straggler Nodes / Cluster Failure
-tpt-llm-scale uses tpt-tessera's dynamic quorum to re-route work instantly, avoiding centralized single points of failure.
+tpt-llm-scale uses tpt-tessera's dynamic quorum to re-route work instantly, avoiding centralized single points of failure. [Superseded: see the Decisions in TODO.md.]
 License Contamination
 cargo-deny strictly blocks non-MIT and C-binding dependencies at the CI level.
 8. Roadmap and Milestones
@@ -120,7 +121,7 @@ Initialize tpt-llm workspace in tpt-solutions.
 Configure cargo-deny with strict MIT and Pure Rust rules.
 Define core #![no_std] traits in tpt-llm-core (Tensor, Module, Optimizer).
 Phase 2: The Pipeline (Weeks 3-6)
-Implement tpt-llm-data integrating tpt-archon for zero-copy Parquet streaming.
+Implement tpt-llm-data integrating tpt-archon for zero-copy Parquet streaming. [Superseded: see the Decisions in TODO.md.]
 Implement tpt-llm-token with clean-room BPE and tpt-telos verified byte-fallback.
 Milestone: Successfully stream 100GB of deduplicated text into memory-mapped token batches with zero OOM.
 Phase 3: The Math & Execution (Weeks 7-10)
@@ -129,7 +130,7 @@ Implement tpt-llm-model (basic Transformer block) with compile-time shape checki
 Route tensor operations through tpt-crucible and tpt-gpu.
 Milestone: Train a small (125M parameter) model on a single node with mathematically verified optimizer steps.
 Phase 4: The Scale (Weeks 11-14)
-Implement tpt-llm-scale integrating tpt-tessera.
+Implement tpt-llm-scale integrating tpt-tessera. [Superseded: see the Decisions in TODO.md.]
 Implement 3D parallelism (Data, Tensor, Pipeline) using decentralized quorum consensus.
 Milestone: Successfully train a model across a heterogeneous, simulated ambient compute cluster, gracefully handling simulated node dropouts without crashing the training loop.
 9. Conclusion

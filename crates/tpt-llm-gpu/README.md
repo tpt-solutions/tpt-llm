@@ -24,7 +24,25 @@ At tpt-gpu commit `849117b` the `cuda` path does not work on this machine. Three
 2. The backend must use the device's primary context. cuBLAS fails with a separately created context.
 3. `cublasSgemm` must receive device pointers, not host pointers.
 
-Until these land upstream, apply the patch to a fork of tpt-gpu and point a `[patch]` entry at it.
+Until these land upstream, apply the patch to a local copy of tpt-gpu and point a `[patch]` entry at it:
+
+```sh
+git clone https://github.com/tpt-solutions/tpt-gpu ../tpt-gpu
+cd ../tpt-gpu
+git checkout 849117b
+git apply ../tpt-llm/patches/tpt-gpu-cuda-fixes.patch
+```
+
+Then, in the tpt-llm workspace `Cargo.toml`, add a patch entry that points at the local copy:
+
+```toml
+[patch."https://github.com/tpt-solutions/tpt-gpu"]
+tpt-gpu-primitives = { path = "../tpt-gpu/crates/tpt-gpu-primitives" }
+```
+
+Build with `--features cuda`. Remove the patch entry once the fixes are merged upstream.
+
+The patch was checked against commit `849117b`: it applies cleanly, and `cargo check -p tpt-gpu-primitives --features cuda` passes on the patched tree. That check compiles the code; it does not run a GPU.
 
 ## Verification
 

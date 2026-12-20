@@ -1,0 +1,18 @@
+# The transformer config with matrix products on the GPU. Needs a build with the gpu
+# feature, for example: cargo run -p tpt-llm --features gpu -- train --config ...
+# The CUDA path also needs the upstream fixes in patches/ (see crates/tpt-llm-gpu/README.md).
+shard = "target/quickstart/sample.tpts"
+arch = "transformer"
+dim = 320
+hidden = 1280
+heads = 4
+layers = 6
+ctx = 128
+batch = 4
+steps = 1000
+lr = 0.001
+gpu = true
+checkpoint = "target/gpu/transformer.ckpt"
+checkpoint_every = 100
+metrics = "target/gpu/transformer-metrics.csv"
+manifest = "target/gpu/transformer.json"
