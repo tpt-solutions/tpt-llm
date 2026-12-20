@@ -2107,16 +2107,13 @@ mod tests {
         });
     }
 
-    #[test]
-    fn mamba_block_matches_the_model_crate() {
+    #[allow(non_snake_case)]
+    fn mamba_matches<const D: usize, const S: usize, const T: usize>(seed: u64) {
         use tpt_llm_core::{Matrix, Module};
         use tpt_llm_model::ssm::MambaBlock;
         use tpt_llm_rt::SplitMix64;
 
-        const T: usize = 6;
-        const D: usize = 3;
-        const S: usize = 2;
-        let mut rng = SplitMix64::new(12);
+        let mut rng = SplitMix64::new(seed);
         let blk: MambaBlock<D, S> = MambaBlock::init(&mut rng);
         let flat2 = |m: &[[f32; D]; D]| -> Vec<f32> { m.iter().flatten().copied().collect() };
 
@@ -2176,6 +2173,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mamba_block_matches_the_model_crate() {
+        mamba_matches::<3, 2, 6>(12);
+    }
+
+    #[test]
+    fn mamba_block_matches_a_larger_model() {
+        mamba_matches::<5, 4, 9>(99);
+    }
+
     /// Inputs for an RWKV block, in [`RwkvVars::from_slice`] order, preceded by `x`.
     fn rwkv_inputs(t_len: usize, d: usize) -> Vec<(usize, usize, Vec<f32>)> {
         let small = |len, seed| -> Vec<f32> { values(len, seed).iter().map(|x| 0.5 * x).collect() };
@@ -2216,15 +2223,13 @@ mod tests {
         });
     }
 
-    #[test]
-    fn rwkv_block_matches_the_model_crate() {
+    #[allow(non_snake_case)]
+    fn rwkv_matches<const D: usize, const T: usize>(seed: u64) {
         use tpt_llm_core::{Matrix, Module};
         use tpt_llm_model::RwkvBlock;
         use tpt_llm_rt::SplitMix64;
 
-        const T: usize = 6;
-        const D: usize = 3;
-        let mut rng = SplitMix64::new(33);
+        let mut rng = SplitMix64::new(seed);
         let blk: RwkvBlock<D> = RwkvBlock::init(&mut rng);
         let flat = |rows: &[[f32; D]]| -> Vec<f32> { rows.iter().flatten().copied().collect() };
         let x: Vec<[f32; D]> = (0..T)
@@ -2269,6 +2274,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rwkv_block_matches_the_model_crate() {
+        rwkv_matches::<3, 6>(33);
+    }
+
+    #[test]
+    fn rwkv_block_matches_a_larger_model() {
+        rwkv_matches::<5, 9>(71);
     }
 
     /// Counts calls and multiplies on the CPU; optionally fails every call.

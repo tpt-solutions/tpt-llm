@@ -1,5 +1,7 @@
 # Changelog
 ## Unreleased
+- tpt-llm-data: MinHash stores 32 bits per signature slot instead of 64, halving the memory per kept document; keep decisions are unchanged on the probe corpus.
+- tpt-llm-grad: Mamba and RWKV cross-checks against tpt-llm-model now run two sizes each.
 - Benchmarks: `examples/update-benchmarks.sh` regenerates the token, data and training timing tables in BENCHMARKS.md from fresh runs.
 - tpt-llm CLI: `train` reads the shard in place. Training windows are indexed over the memory-mapped shard and each batch is read from it, instead of copying the whole corpus into memory. Results are unchanged (the quickstart replay hash is identical).
 - tpt-llm CLI: `--arch mlp` also reads the shard in place; its pairs are generated per step (`BigramMlp::loss_and_grad_iter`, `train_step_iter`), with identical results.

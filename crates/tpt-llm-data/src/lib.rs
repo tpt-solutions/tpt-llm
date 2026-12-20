@@ -165,7 +165,11 @@ pub fn dedup_minhash(
         .collect();
 
     let mut keep = vec![true; reader.num_docs()];
-    let mut signatures: Vec<Option<Vec<u64>>> = vec![None; reader.num_docs()];
+    // Kept documents' signatures, stored flat as the low 32 bits of each slot: half the memory
+    // of full values. A false agreement needs two different values to match in 32 bits, which
+    // is about 2^-32 per slot. `offset[i]` is where document i's signature starts.
+    let mut stored: Vec<u32> = Vec::new();
+    let mut offset = vec![usize::MAX; reader.num_docs()];
     let mut bands: Vec<HashMap<u64, Vec<usize>>> = vec![HashMap::new(); cfg.bands];
 
     for i in 0..reader.num_docs() {
@@ -182,11 +186,11 @@ pub fn dedup_minhash(
         candidates.sort_unstable();
         candidates.dedup();
 
+        let sig32: Vec<u32> = sig.iter().map(|&h| h as u32).collect();
         let duplicate = candidates.iter().any(|&j| {
             keep[j]
-                && signatures[j]
-                    .as_ref()
-                    .is_some_and(|other| estimated_jaccard(&sig, other) >= cfg.threshold)
+                && estimated_jaccard(&sig32, &stored[offset[j]..offset[j] + cfg.num_hashes])
+                    >= cfg.threshold
         });
 
         if duplicate {
@@ -196,7 +200,8 @@ pub fn dedup_minhash(
                 let key = band_key(&sig[b * rows..(b + 1) * rows], b);
                 table.entry(key).or_default().push(i);
             }
-            signatures[i] = Some(sig);
+            offset[i] = stored.len();
+            stored.extend_from_slice(&sig32);
         }
     }
     Ok(keep)
@@ -236,7 +241,7 @@ fn band_key(rows: &[u64], band: usize) -> u64 {
 }
 
 /// Fraction of signature slots that agree: an unbiased estimate of Jaccard similarity.
-fn estimated_jaccard(a: &[u64], b: &[u64]) -> f32 {
+fn estimated_jaccard(a: &[u32], b: &[u32]) -> f32 {
     let same = a.iter().zip(b).filter(|(x, y)| x == y).count();
     same as f32 / a.len() as f32
 }
