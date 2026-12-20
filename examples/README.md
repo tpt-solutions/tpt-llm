@@ -65,3 +65,7 @@ cargo run --release
 ```
 
 It trains a 2-layer transformer on one short sentence, prints the loss, and continues a prompt greedily. It uses the crates as path dependencies, so it works from inside this repository. To use it elsewhere, replace the paths with versions once the crates are published.
+
+## Benchmarks
+
+`bash examples/update-benchmarks.sh` reruns the token and data benchmarks and a small training run, then rewrites the generated tables in [BENCHMARKS.md](../BENCHMARKS.md). The numbers depend on the machine it runs on.

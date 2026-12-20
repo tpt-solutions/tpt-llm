@@ -123,7 +123,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 ### Automation
 - [x] CI matrix: add `windows-latest` (development is on Windows; mmap and paths differ). Done: a `windows` job runs `cargo test --workspace`. The same tests pass on this machine; the GitHub run is not seen yet.
 - [x] CI smoke test that runs the quickstart through the binary. Done: the Ubuntu job runs `examples/quickstart.sh`. `tests/cli.rs` also runs the quickstart flow through the library entry point on every platform.
-- [ ] Generate README/BENCHMARKS parameter and timing tables from actual `train` and benchmark output. Partly done: a test fails if the documented parameter count drifts (`readme_parameter_count_matches_the_model`). Timing tables are still written by hand.
+- [x] Generate README/BENCHMARKS parameter and timing tables from actual `train` and benchmark output. Partly done: a test fails if the documented parameter count drifts (`readme_parameter_count_matches_the_model`). Timing tables are generated: `examples/update-benchmarks.sh` reruns the benchmarks and a fixed small training run and rewrites the marked block in BENCHMARKS.md. The older hand-recorded training runs are kept and labelled as such.
 - [x] Release automation (release-plz or similar) and Dependabot for cargo. Done: tag-triggered release workflow (not run yet) and Dependabot for cargo and GitHub Actions. release-plz was not added.
 
 ## Known risks
