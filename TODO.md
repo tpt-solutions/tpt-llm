@@ -89,7 +89,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] Training: long documents are truncated to `--ctx` tokens; the rest is never trained on. Done: documents are split into overlapping windows.
 - [x] `shard build`: optional `--tokenizer` output so the shard can be decoded and new text encoded the same way. Done (decode command still open, see Features).
 - [x] `data dedup`: write a deduplicated shard, not only counts. Done: `--out`, and `--show N` prints removed documents.
-- [x] Memory: `shard build` and `token train` read the whole corpus into memory. Done: the tokenizer is trained on a sample (`--sample-docs`) and the corpus is streamed. `train` and `data dedup` (exact mode) now read the shard in place instead of copying it. Still open: `data dedup --minhash` keeps one 128-value signature per kept document, and `--arch mlp` still loads every document.
+- [x] Memory: `shard build` and `token train` read the whole corpus into memory. Done: the tokenizer is trained on a sample (`--sample-docs`) and the corpus is streamed. `train` (all architectures) and `data dedup` (exact mode) read the shard in place instead of copying it; `--arch mlp` generates its pairs from the shard at each step, with bit-identical results. Still open: `data dedup --minhash` keeps one 128-value signature per kept document.
 - [ ] Publishing: `tpt-llm-gpu` and `tpt-llm-model` depend on git repos (tpt-gpu-primitives, tpt-crucible-common). BLOCKED on upstream: `cargo publish` resolves the declared versions, which are not on crates.io. Needs those crates published first, or the git deps removed from the published manifests. Not fixable in this repo alone.
 
 ### Documentation drift

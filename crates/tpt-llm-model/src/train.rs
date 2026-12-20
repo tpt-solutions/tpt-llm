@@ -132,8 +132,24 @@ impl BigramMlp {
     ///
     /// # Panics
     /// Panics if a token ID is outside the vocabulary or `grad` has the wrong length.
-    pub fn loss_and_grad(&self, pairs: &[(u32, u32)], mut grad: Option<&mut [f32]>) -> f32 {
-        if pairs.is_empty() {
+    pub fn loss_and_grad(&self, pairs: &[(u32, u32)], grad: Option<&mut [f32]>) -> f32 {
+        self.loss_and_grad_iter(pairs.iter().copied(), pairs.len(), grad)
+    }
+
+    /// As [`loss_and_grad`](Self::loss_and_grad), for pairs produced on demand: `count` is
+    /// the number of pairs `pairs` yields, and must be exact. The pairs are summed in the
+    /// order given, so the result is the same as for the equivalent slice.
+    ///
+    /// # Panics
+    /// Panics if `pairs` yields a number of items other than `count`, a token ID is outside
+    /// the vocabulary, or `grad` has the wrong length.
+    pub fn loss_and_grad_iter(
+        &self,
+        pairs: impl Iterator<Item = (u32, u32)>,
+        count: usize,
+        mut grad: Option<&mut [f32]>,
+    ) -> f32 {
+        if count == 0 {
             return 0.0;
         }
         let l = Self::layout(self.vocab, self.dim, self.hidden);
@@ -141,7 +157,8 @@ impl BigramMlp {
             assert_eq!(g.len(), l.total, "gradient buffer has the wrong length");
             g.iter_mut().for_each(|v| *v = 0.0);
         }
-        let n = pairs.len() as f32;
+        let n = count as f32;
+        let mut seen = 0usize;
         let mut a = vec![0.0f32; self.hidden];
         let mut g_act = vec![0.0f32; self.hidden];
         let mut z = vec![0.0f32; self.vocab];
@@ -149,7 +166,8 @@ impl BigramMlp {
         let mut dg = vec![0.0f32; self.hidden];
         let mut loss = 0.0f32;
 
-        for &(prev, next) in pairs {
+        for (prev, next) in pairs {
+            seen += 1;
             let (prev, next) = (prev as usize, next as usize);
             assert!(
                 prev < self.vocab && next < self.vocab,
@@ -195,13 +213,25 @@ impl BigramMlp {
                 }
             }
         }
+        assert_eq!(seen, count, "pair iterator length does not match count");
         loss / n
     }
 
     /// One optimizer step on `pairs`. Returns the loss before the step.
     pub fn train_step<O: Optimizer<[f32]>>(&mut self, opt: &mut O, pairs: &[(u32, u32)]) -> f32 {
+        self.train_step_iter(opt, pairs.iter().copied(), pairs.len())
+    }
+
+    /// As [`train_step`](Self::train_step), for pairs produced on demand (see
+    /// [`loss_and_grad_iter`](Self::loss_and_grad_iter)).
+    pub fn train_step_iter<O: Optimizer<[f32]>>(
+        &mut self,
+        opt: &mut O,
+        pairs: impl Iterator<Item = (u32, u32)>,
+        count: usize,
+    ) -> f32 {
         let mut grad = vec![0.0f32; self.params.len()];
-        let loss = self.loss_and_grad(pairs, Some(&mut grad));
+        let loss = self.loss_and_grad_iter(pairs, count, Some(&mut grad));
         opt.step(&mut self.params, &grad);
         loss
     }
@@ -226,6 +256,24 @@ mod tests {
 
     fn sample_pairs() -> Vec<(u32, u32)> {
         vec![(0, 1), (1, 2), (2, 0), (0, 2), (3, 1), (4, 4), (1, 0)]
+    }
+
+    #[test]
+    fn iterator_pairs_match_the_slice_exactly() {
+        // Streamed pairs must give bit-identical loss and gradient to the slice.
+        let mut rng = SplitMix64::new(9);
+        let model = BigramMlp::init(5, 3, 4, &mut rng);
+        let pairs = sample_pairs();
+        let mut g_slice = vec![0.0f32; model.num_params()];
+        let mut g_iter = vec![0.0f32; model.num_params()];
+        let l_slice = model.loss_and_grad(&pairs, Some(&mut g_slice));
+        let l_iter =
+            model.loss_and_grad_iter(pairs.iter().copied(), pairs.len(), Some(&mut g_iter));
+        assert_eq!(l_slice.to_bits(), l_iter.to_bits());
+        assert!(g_slice
+            .iter()
+            .zip(&g_iter)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]

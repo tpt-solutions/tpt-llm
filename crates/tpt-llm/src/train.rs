@@ -286,25 +286,26 @@ fn train_mlp(path: &str, kv: &[(&str, &str)]) -> CliResult {
         return usage_error("--steps must be at least 1");
     }
 
-    let docs = read_docs(path)?;
-    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
-    let (train_docs, val_docs) = match split_docs(docs, val_frac) {
-        Ok(v) => v,
-        Err(e) => return usage_error(&e),
-    };
-    let pairs = tpt_llm_model::train::pairs_from_docs(train_docs.iter().map(Vec::as_slice));
-    if pairs.is_empty() {
+    // Pairs are generated from the mapped shard at each step, not stored.
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    reader.verify_checksum()?;
+    let vocab = vocab_of(&reader)?;
+    let n_docs = reader.num_docs();
+    let n_train = train_count(n_docs, val_frac);
+    let pairs = count_pairs(&reader, 0..n_train)?;
+    if pairs == 0 {
         return usage_error("training split has no adjacent token pairs");
     }
-    let val_pairs = tpt_llm_model::train::pairs_from_docs(val_docs.iter().map(Vec::as_slice));
+    let val_pairs = count_pairs(&reader, n_train..n_docs)?;
 
     let mut rng = SplitMix64::new(seed);
     let mut model = tpt_llm_model::train::BigramMlp::init(vocab, dim, hidden, &mut rng);
     let mut opt = AdamW::new(lr, 0.0);
     let mut report = format!(
         "training mlp on {} pairs, {} validation pairs, vocab {vocab}, {} parameters\n",
-        pairs.len(),
-        val_pairs.len(),
+        pairs,
+        val_pairs,
         model.num_params()
     );
     let every = (steps / 10).max(1);
@@ -312,14 +313,18 @@ fn train_mlp(path: &str, kv: &[(&str, &str)]) -> CliResult {
     let mut last = f32::NAN;
     let mut val = None;
     for step in 0..steps {
-        last = model.train_step(&mut opt, &pairs);
+        last = model.train_step_iter(&mut opt, shard_pairs(&reader, 0..n_train), pairs);
         if step == 0 {
             first = last;
         }
         if step % every == 0 || step + 1 == steps {
             let _ = write!(report, "step {step:>6}  train loss {last:.4}");
-            if !val_pairs.is_empty() {
-                let v = model.loss_and_grad(&val_pairs, None);
+            if val_pairs > 0 {
+                let v = model.loss_and_grad_iter(
+                    shard_pairs(&reader, n_train..n_docs),
+                    val_pairs,
+                    None,
+                );
                 let _ = write!(report, "  val loss {v:.4}");
                 val = Some(v);
             }
@@ -328,6 +333,32 @@ fn train_mlp(path: &str, kv: &[(&str, &str)]) -> CliResult {
     }
     write_summary(&mut report, first, last, val, vocab);
     ok(report)
+}
+
+/// `(prev, next)` token pairs of the shard documents in `docs`, in order.
+fn shard_pairs<'a>(
+    reader: &'a ShardReader<'a>,
+    docs: Range<usize>,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    // Every document was read by `vocab_of` before training, so these reads cannot fail.
+    docs.flat_map(move |d| {
+        let doc = reader
+            .doc(d)
+            .expect("document was validated before training");
+        (0..doc.len().saturating_sub(1)).map(move |i| {
+            let at = |k| doc.get(k).expect("index is within the document");
+            (at(i), at(i + 1))
+        })
+    })
+}
+
+/// Number of adjacent-token pairs in the shard documents in `docs`.
+fn count_pairs(reader: &ShardReader<'_>, docs: Range<usize>) -> Result<usize, ShardError> {
+    let mut total = 0;
+    for d in docs {
+        total += reader.doc(d)?.len().saturating_sub(1);
+    }
+    Ok(total)
 }
 
 /// Trains `TinyLm` on a shard. Each optimiser step averages the gradient over `--batch`
@@ -698,28 +729,6 @@ pub fn make_backend(
     {
         Err("this build has no GPU support; rebuild tpt-llm with --features gpu".into())
     }
-}
-
-/// Token IDs of each document.
-pub type Docs = Vec<Vec<u32>>;
-
-/// Token IDs of every document in a shard (checksum verified first).
-pub fn read_docs(path: &str) -> Result<Docs, Box<dyn Error>> {
-    let shard = MappedShard::open(path)?;
-    let reader = shard.reader()?;
-    reader.verify_checksum()?;
-    let mut docs = Vec::with_capacity(reader.num_docs());
-    for i in 0..reader.num_docs() {
-        docs.push(reader.doc(i)?.iter().collect());
-    }
-    Ok(docs)
-}
-
-/// Splits documents into training and validation sets. The last `val_frac` of the
-/// documents (at least one when `val_frac > 0` and there are two or more) are validation.
-pub fn split_docs(mut docs: Docs, val_frac: f32) -> Result<(Docs, Docs), String> {
-    let val = docs.split_off(train_count(docs.len(), val_frac));
-    Ok((docs, val))
 }
 
 /// How many of `n` documents are training documents; the rest are validation.
