@@ -48,6 +48,8 @@ The patch was checked against commit `849117b`: it applies cleanly, and `cargo c
 
 On an RTX 3050, the GEMM result matched the CPU result with a maximum error of 4e-7 after the patch was applied. The `cuda` gemm tests pass. Attention and conv2d/conv3d vendor-path tests still fail; see `TODO.md`.
 
+End to end: `tpt-llm train --config examples/configs/transformer-gpu.toml` with `--features cuda` and the patch applied ran 1000 steps on the RTX 3050 with 0 matmul fallbacks to the CPU. Train loss fell from 6.69 to 0.034; the run took about 15 minutes wall time. That is one run, not a benchmark, and it was not timed against the CPU in the same session.
+
 ## Usage
 
 ```rust

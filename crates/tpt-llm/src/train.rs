@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 use tpt_llm_grad::lm::{Arch, LmConfig, TinyLm};
@@ -11,6 +12,7 @@ use tpt_llm_grad::Tape;
 use tpt_llm_opt::AdamW;
 use tpt_llm_rt::SplitMix64;
 use tpt_llm_shard::mmap::MappedShard;
+use tpt_llm_shard::{ShardError, ShardReader};
 
 use crate::checkpoint::Checkpoint;
 use crate::config;
@@ -351,12 +353,13 @@ fn train_lm(
     let side_manifest = flag_str(kv, "--manifest").map(Path::new);
     let shard_checksum = manifest::shard_checksum(path)?;
 
-    let docs = read_docs(path)?;
-    let vocab = docs.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
-    let (train_docs, val_docs) = match split_docs(docs, lm.val_frac) {
-        Ok(v) => v,
-        Err(e) => return Ok((usage_out(&e), None)),
-    };
+    // The shard stays memory-mapped: documents are read per window, never copied whole.
+    let shard = MappedShard::open(path)?;
+    let reader = shard.reader()?;
+    reader.verify_checksum()?;
+    let vocab = vocab_of(&reader)?;
+    let n_docs = reader.num_docs();
+    let n_train = train_count(n_docs, lm.val_frac);
 
     let resume = match flag_str(kv, "--resume") {
         Some(p) => Some(Checkpoint::load(Path::new(p))?),
@@ -403,8 +406,8 @@ fn train_lm(
             (fresh, lm.ctx)
         }
     };
-    let train_seqs = to_windows(&train_docs, ctx);
-    let val_seqs = to_windows(&val_docs, ctx);
+    let train_seqs = index_windows(&reader, 0..n_train, ctx)?;
+    let val_seqs = index_windows(&reader, n_train..n_docs, ctx)?;
     if train_seqs.is_empty() {
         return Ok((
             usage_out("training split has no document with at least two tokens"),
@@ -448,7 +451,7 @@ fn train_lm(
     if resume.is_some() {
         let _ = writeln!(report, "resumed from step {start}");
     }
-    let mut metrics = String::from("step,train_loss,val_loss,lr\n");
+    let mut metrics = String::from("step,train_loss,val_loss,lr,grad_norm\n");
 
     let total = lm.steps;
     let every = (total / 10).max(1);
@@ -465,18 +468,28 @@ fn train_lm(
     let mut val: Option<f32> = None;
     let mut ema: Option<f32> = None;
     let mut best: Option<f32> = None;
+    // Largest gradient norm over the accepted steps; a rolled-back step is not counted.
+    let mut peak_grad = 0.0f32;
     while step < total {
-        let pairs: Vec<(&[usize], &[usize])> = (0..lm.batch)
+        let batch: Vec<Vec<usize>> = (0..lm.batch)
             .map(|j| {
-                let seq = &train_seqs[(step * lm.batch + j) % train_seqs.len()];
-                (&seq[..seq.len() - 1], &seq[1..])
+                read_window(
+                    &reader,
+                    train_seqs[(step * lm.batch + j) % train_seqs.len()],
+                )
             })
+            .collect::<Result<_, _>>()?;
+        let pairs: Vec<(&[usize], &[usize])> = batch
+            .iter()
+            .map(|seq| (&seq[..seq.len() - 1], &seq[1..]))
             .collect();
         let before = Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr);
-        let loss = model.train_step_batch(&mut opt, &pairs, &mut tape);
+        let (loss, grad_sq) = model.train_step_batch_monitored(&mut opt, &pairs, &mut tape);
+        let grad_norm = grad_sq.sqrt();
         // The smoothed loss, not this batch's loss: one hard batch is normal, a trend is not.
+        // A non-finite gradient is divergence even when the loss is still finite.
         let candidate = ema.map_or(loss, |e| 0.9 * e + 0.1 * loss);
-        if !healthy(candidate, best, lm.spike) {
+        if !healthy(candidate, best, lm.spike) || !grad_norm.is_finite() {
             rollbacks += 1;
             consecutive += 1;
             if rollbacks > lm.max_rollbacks {
@@ -528,22 +541,26 @@ fn train_lm(
             first = loss;
         }
         last = loss;
+        peak_grad = peak_grad.max(grad_norm);
         let is_log = (step - 1) % every == 0 || step == total;
         let mut val_here = None;
         if is_log && !val_seqs.is_empty() {
-            let v = mean_loss(&model, &val_seqs, &mut tape);
+            let v = mean_loss(&model, &reader, &val_seqs, &mut tape)?;
             val = Some(v);
             val_here = Some(v);
         }
         if is_log {
-            let _ = write!(report, "step {step:>6}  train loss {last:.4}");
+            let _ = write!(
+                report,
+                "step {step:>6}  train loss {last:.4}  grad norm {grad_norm:.4}"
+            );
             if let Some(v) = val_here {
                 let _ = write!(report, "  val loss {v:.4}");
             }
             report.push('\n');
         }
         let val_field = val_here.map_or(String::new(), |v| v.to_string());
-        let _ = writeln!(metrics, "{step},{loss},{val_field},{lr}");
+        let _ = writeln!(metrics, "{step},{loss},{val_field},{lr},{grad_norm}");
         if step % lm.ckpt_every == 0 || step == total {
             if let Some(p) = side_checkpoint {
                 Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr).save(p)?;
@@ -555,6 +572,7 @@ fn train_lm(
         std::fs::write(p, &metrics)?;
     }
     write_summary(&mut report, first, last, val, vocab);
+    let _ = writeln!(report, "peak gradient norm {peak_grad:.4}");
     if rollbacks > 0 {
         let _ = writeln!(report, "rollbacks: {rollbacks}");
     }
@@ -583,33 +601,71 @@ fn train_lm(
 /// Splits each document into windows of `ctx + 1` tokens that advance by `ctx`, so every
 /// token after the first is predicted exactly once. Windows shorter than two tokens are
 /// dropped. Long documents are kept whole, rather than truncated to the first window.
-pub fn to_windows(docs: &[Vec<u32>], ctx: usize) -> Vec<Vec<usize>> {
+/// A window of one document: tokens `start..end` of document `doc` in the shard.
+/// Windows are indexed rather than copied, so training reads tokens from the mapped shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub doc: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Windows over the shard documents in `docs`, in order. A window holds `ctx + 1` tokens
+/// (the last one may be shorter) and consecutive windows overlap by one token, so every
+/// token after the first is a target exactly once. Documents under two tokens yield nothing.
+pub fn index_windows(
+    reader: &ShardReader<'_>,
+    docs: Range<usize>,
+    ctx: usize,
+) -> Result<Vec<Window>, ShardError> {
     assert!(ctx >= 1, "ctx must be at least 1");
     let mut out = Vec::new();
-    for d in docs {
+    for doc in docs {
+        let len = reader.doc(doc)?.len();
         let mut start = 0;
-        while start + 1 < d.len() {
-            let end = (start + ctx + 1).min(d.len());
-            out.push(d[start..end].iter().map(|&t| t as usize).collect());
-            if end == d.len() {
+        while start + 1 < len {
+            let end = (start + ctx + 1).min(len);
+            out.push(Window { doc, start, end });
+            if end == len {
                 break;
             }
             start += ctx;
         }
     }
-    out
+    Ok(out)
 }
 
-/// Mean per-sequence loss over `seqs`, without updating the model.
-fn mean_loss(model: &TinyLm, seqs: &[Vec<usize>], tape: &mut Tape) -> f32 {
-    let total: f32 = seqs
-        .iter()
-        .map(|seq| {
-            tape.clear();
-            model.loss_with_tape(tape, &seq[..seq.len() - 1], &seq[1..])
-        })
-        .sum();
-    total / seqs.len() as f32
+/// The tokens of one window, read from the shard.
+pub fn read_window(reader: &ShardReader<'_>, w: Window) -> Result<Vec<usize>, ShardError> {
+    let doc = reader.doc(w.doc)?;
+    (w.start..w.end)
+        .map(|i| doc.get(i).map(|t| t as usize).ok_or(ShardError::Truncated))
+        .collect()
+}
+
+/// Mean per-sequence loss over `windows`, without updating the model.
+fn mean_loss(
+    model: &TinyLm,
+    reader: &ShardReader<'_>,
+    windows: &[Window],
+    tape: &mut Tape,
+) -> Result<f32, ShardError> {
+    let mut total = 0.0f32;
+    for &w in windows {
+        let seq = read_window(reader, w)?;
+        tape.clear();
+        total += model.loss_with_tape(tape, &seq[..seq.len() - 1], &seq[1..]);
+    }
+    Ok(total / windows.len() as f32)
+}
+
+/// One more than the largest token ID in the shard, found in a streaming pass.
+fn vocab_of(reader: &ShardReader<'_>) -> Result<usize, ShardError> {
+    let mut max = 0u32;
+    for i in 0..reader.num_docs() {
+        max = reader.doc(i)?.iter().fold(max, u32::max);
+    }
+    Ok(max as usize + 1)
 }
 
 fn write_summary(report: &mut String, first: f32, last: f32, val: Option<f32>, vocab: usize) {
@@ -662,14 +718,17 @@ pub fn read_docs(path: &str) -> Result<Docs, Box<dyn Error>> {
 /// Splits documents into training and validation sets. The last `val_frac` of the
 /// documents (at least one when `val_frac > 0` and there are two or more) are validation.
 pub fn split_docs(mut docs: Docs, val_frac: f32) -> Result<(Docs, Docs), String> {
-    let n = docs.len();
+    let val = docs.split_off(train_count(docs.len(), val_frac));
+    Ok((docs, val))
+}
+
+/// How many of `n` documents are training documents; the rest are validation.
+pub fn train_count(n: usize, val_frac: f32) -> usize {
     let mut n_val = (n as f32 * val_frac).round() as usize;
     if val_frac > 0.0 && n >= 2 {
         n_val = n_val.max(1);
     }
-    n_val = n_val.min(n.saturating_sub(1));
-    let val = docs.split_off(n - n_val);
-    Ok((docs, val))
+    n - n_val.min(n.saturating_sub(1))
 }
 
 fn parse_val_frac(pairs: &[(&str, &str)]) -> Result<f32, String> {
@@ -685,10 +744,25 @@ fn parse_val_frac(pairs: &[(&str, &str)]) -> Result<f32, String> {
 mod tests {
     use super::*;
 
+    fn windows_of(docs: &[Vec<u32>], ctx: usize) -> Vec<Vec<usize>> {
+        use tpt_llm_shard::{Dtype, ShardWriter};
+        let mut w = ShardWriter::new(std::io::Cursor::new(Vec::new()), Dtype::U32).unwrap();
+        for d in docs {
+            w.push_doc(d).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let reader = ShardReader::from_bytes(&bytes).unwrap();
+        index_windows(&reader, 0..docs.len(), ctx)
+            .unwrap()
+            .into_iter()
+            .map(|w| read_window(&reader, w).unwrap())
+            .collect()
+    }
+
     #[test]
     fn windows_cover_every_target_once() {
         let doc: Vec<u32> = (0..5).collect();
-        let windows = to_windows(&[doc], 2);
+        let windows = windows_of(&[doc], 2);
         // Targets (positions 1..) across windows must be each of 1..=4 exactly once.
         let mut targets: Vec<usize> = Vec::new();
         for w in &windows {
@@ -700,8 +774,8 @@ mod tests {
 
     #[test]
     fn short_documents_are_dropped() {
-        assert!(to_windows(&[vec![7]], 4).is_empty());
-        assert_eq!(to_windows(&[vec![1, 2]], 4), vec![vec![1, 2]]);
+        assert!(windows_of(&[vec![7]], 4).is_empty());
+        assert_eq!(windows_of(&[vec![1, 2]], 4), vec![vec![1, 2]]);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 # Changelog
 ## Unreleased
+- tpt-llm CLI: `train` reads the shard in place. Training windows are indexed over the memory-mapped shard and each batch is read from it, instead of copying the whole corpus into memory. Results are unchanged (the quickstart replay hash is identical).
+- tpt-llm CLI: `data dedup` exact mode compares documents inside the shard instead of copying them all first.
+- tpt-llm CLI: gradient norm is monitored per step. It appears in the metrics CSV (new `grad_norm` column), in the log lines and as a peak in the summary. A non-finite gradient norm counts as divergence and triggers the usual rollback. New `TinyLm::train_step_batch_monitored`.
 - tpt-llm CLI: training checkpoints with exact resume (`--checkpoint`, `--resume`), rollback on divergence with a halved learning rate (`--spike`, `--max-rollbacks`), per-step metrics (`--metrics`), run manifests and `replay`, config files (`--config`), `generate` sampling, `token decode`, `check-grad` finite-difference checks, and `help`.
 - tpt-llm CLI: `shard build` and `token train` stream the corpus, training the tokenizer on a sample; they accept JSON Lines and directories (`--format`, `--field`); `shard build` saves its tokenizer next to the shard; `data dedup --out` writes a deduplicated shard and `--show` prints removed documents.
 - tpt-llm-grad: `TinyLm::from_params` and `TinyLm::check_shape`.

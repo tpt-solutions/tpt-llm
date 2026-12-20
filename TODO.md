@@ -89,7 +89,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] Training: long documents are truncated to `--ctx` tokens; the rest is never trained on. Done: documents are split into overlapping windows.
 - [x] `shard build`: optional `--tokenizer` output so the shard can be decoded and new text encoded the same way. Done (decode command still open, see Features).
 - [x] `data dedup`: write a deduplicated shard, not only counts. Done: `--out`, and `--show N` prints removed documents.
-- [x] Memory: `shard build` and `token train` read the whole corpus into memory. Done: the tokenizer is trained on a sample (`--sample-docs`) and the corpus is streamed. Still open: `train` and `data dedup` load the whole shard.
+- [x] Memory: `shard build` and `token train` read the whole corpus into memory. Done: the tokenizer is trained on a sample (`--sample-docs`) and the corpus is streamed. `train` and `data dedup` (exact mode) now read the shard in place instead of copying it. Still open: `data dedup --minhash` keeps one 128-value signature per kept document, and `--arch mlp` still loads every document.
 - [ ] Publishing: `tpt-llm-gpu` and `tpt-llm-model` depend on git repos (tpt-gpu-primitives, tpt-crucible-common). BLOCKED on upstream: `cargo publish` resolves the declared versions, which are not on crates.io. Needs those crates published first, or the git deps removed from the published manifests. Not fixable in this repo alone.
 
 ### Documentation drift
@@ -98,7 +98,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] `spec.txt`: still describes Parquet/Arrow via tpt-archon and says "no CUDA bindings". Done: a status note at the top, and each superseded line is marked.
 - [x] `CONTRIBUTING.md`: "do not open pull requests" blocked outside contributors. Done: pull requests are accepted, with the CI checks listed (recommended option; revert if you want issues only).
 - [x] `SECURITY.md` is missing (listed as done under Docs above). Done: private reporting via GitHub, and what is in scope.
-- [x] GPU path: document how to apply `patches/tpt-gpu-cuda-fixes.patch` so it can be reproduced. Done. Checked: the patch applies cleanly at tpt-gpu 849117b, and `cargo check -p tpt-gpu-primitives --features cuda` passes on the patched tree. Not run on a GPU here.
+- [x] GPU path: document how to apply `patches/tpt-gpu-cuda-fixes.patch` so it can be reproduced. Done. Checked: the patch applies cleanly at tpt-gpu 849117b, and `cargo check -p tpt-gpu-primitives --features cuda` passes on the patched tree. Run on the RTX 3050 here: the transformer-gpu config, 1000 steps, 0 CPU fallbacks (see the crate README).
 - [ ] Mamba and RWKV are implemented in both `tpt-llm-model` and `tpt-llm-grad`, kept in sync by a 1e-4 test. Consolidate to one implementation. DEFERRED: `tpt-llm-model` uses typed const-generic matrices and is no_std; `tpt-llm-grad` works on flat vectors and is also no_std. Merging them needs a design for one typed API over both, so it is not a quick change. The cross-check test keeps them in step meanwhile.
 
 ### Features
@@ -107,7 +107,7 @@ Tick boxes as work completes. Source of truth for scope: `spec.txt`.
 - [x] Config file (`tpt-llm.toml`) for reproducible runs. Done: `train --config run.toml`; command-line flags override it. Examples in `examples/configs/`.
 - [x] Per-step metrics written to CSV or JSON. Done as CSV: `--metrics`.
 - [x] Run manifest (config, seed, shard checksum, tokenizer hash, git commit) and a `replay` command that checks the loss curve matches. Done: `--manifest` and `replay`, which checks the final losses, step count, rollbacks, a hash of the weights and the shard checksum. Not included: a tokenizer hash, because `train` does not read a tokenizer. Replay checks the weights, which is stricter than the loss curve.
-- [x] Numerical health monitor: grad norm, NaN/Inf and loss-spike detection, with rollback to the last good checkpoint. Done for NaN/Inf and loss spikes, with rollback to recent in-memory states (not to disk checkpoints) and a halved learning rate. NOT done: gradient-norm monitoring (the optimiser step does not expose the norm yet).
+- [x] Numerical health monitor: grad norm, NaN/Inf and loss-spike detection, with rollback to the last good checkpoint. Done for NaN/Inf and loss spikes, with rollback to recent in-memory states (not to disk checkpoints) and a halved learning rate. Gradient-norm monitoring is also done: the norm is logged per step (metrics CSV `grad_norm`, log lines, peak in the summary), and a non-finite norm triggers rollback.
 - [x] `check-grad` command: finite-difference gradient checks on a user's own config. Done: `tpt-llm check-grad`.
 - [x] Dedup report that shows sample removed documents and why. Done: `data dedup --show N`, with the reason for each.
 

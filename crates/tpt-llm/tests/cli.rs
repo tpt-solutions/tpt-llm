@@ -379,8 +379,24 @@ fn config_file_drives_a_run() {
     .unwrap();
     ok(run(&args(&["train", "--config", config.to_str().unwrap()])).unwrap());
     let csv = fs::read_to_string(dir.join("m.csv")).unwrap();
-    assert!(csv.starts_with("step,train_loss,val_loss,lr\n1,"), "{csv}");
+    assert!(
+        csv.starts_with("step,train_loss,val_loss,lr,grad_norm\n1,"),
+        "{csv}"
+    );
     assert_eq!(csv.lines().count(), 3, "header plus two steps: {csv}");
+    let norm: f32 = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .rsplit(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        norm.is_finite() && norm > 0.0,
+        "gradient norm must be a positive number: {csv}"
+    );
 }
 
 #[test]

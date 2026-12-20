@@ -50,7 +50,7 @@ The quickstart builds a shard from `examples/data/sample.txt`, deduplicates it, 
 | `--checkpoint FILE` | | Write a checkpoint here at each `--checkpoint-every` interval and at the end. |
 | `--checkpoint-every N` | `100` | Steps between checkpoints. |
 | `--resume FILE` | | Continue from a checkpoint. The model shape comes from the checkpoint; explicit shape flags must agree with it. The run is then exactly the run that would have happened without stopping. |
-| `--metrics FILE.csv` | | Per-step loss and learning rate, written at the end (also on divergence). |
+| `--metrics FILE.csv` | | Per-step loss, validation loss, learning rate and gradient norm, written at the end (also on divergence). |
 | `--manifest FILE.json` | | Record the arguments and final result, for `replay`. |
 | `--spike X`, `--max-rollbacks N` | `3.0`, `3` | Divergence detection and rollback limit (see below). |
 

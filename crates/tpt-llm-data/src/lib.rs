@@ -59,17 +59,22 @@ impl ZeroCopyStream for ShuffledDocs<'_> {
 /// Documents are bucketed by a 64-bit hash, and each candidate is compared in
 /// full, so a hash collision never drops a distinct document.
 pub fn dedup_exact(reader: &ShardReader<'_>) -> Result<Vec<bool>, ShardError> {
+    // Documents are compared in the shard, not copied: memory is one bucket entry per
+    // distinct document, not the whole corpus.
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut keep = vec![true; reader.num_docs()];
-    let mut docs: Vec<Vec<u32>> = Vec::with_capacity(reader.num_docs());
-    for i in 0..reader.num_docs() {
-        docs.push(reader.doc(i)?.iter().collect());
-    }
-    for (i, doc) in docs.iter().enumerate() {
-        let h = hash_tokens(doc);
-        let bucket = buckets.entry(h).or_default();
-        if bucket.iter().any(|&j| docs[j] == *doc) {
-            keep[i] = false;
+    for (i, slot) in keep.iter_mut().enumerate() {
+        let doc = reader.doc(i)?;
+        let bucket = buckets.entry(hash_tokens(doc.iter())).or_default();
+        let mut duplicate = false;
+        for &j in bucket.iter() {
+            if reader.doc(j)?.iter().eq(doc.iter()) {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            *slot = false;
         } else {
             bucket.push(i);
         }
@@ -122,10 +127,10 @@ fn mulmod(a: u64, b: u64) -> u64 {
     s
 }
 
-fn hash_tokens(tokens: &[u32]) -> u64 {
+fn hash_tokens(tokens: impl Iterator<Item = u32>) -> u64 {
     // FNV-1a over the little-endian token bytes.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &t in tokens {
+    for t in tokens {
         for b in t.to_le_bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -207,7 +212,7 @@ fn signature(doc: &[u32], shingle: usize, coeffs: &[(u64, u64)]) -> Vec<u64> {
         doc.windows(shingle).collect()
     };
     for w in windows {
-        let x = hash_tokens(w) % MERSENNE;
+        let x = hash_tokens(w.iter().copied()) % MERSENNE;
         for (slot, &(a, b)) in sig.iter_mut().zip(coeffs) {
             let h = (mulmod(a, x) + b) % MERSENNE;
             if h < *slot {

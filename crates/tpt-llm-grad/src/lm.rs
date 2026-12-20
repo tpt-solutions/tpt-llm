@@ -365,6 +365,18 @@ impl TinyLm {
         batch: &[(&[usize], &[usize])],
         tape: &mut Tape,
     ) -> f32 {
+        self.train_step_batch_monitored(opt, batch, tape).0
+    }
+
+    /// Like [`train_step_batch`](Self::train_step_batch), and also returns the squared
+    /// L2 norm of the averaged gradient, measured before the optimizer step. Squared
+    /// because this crate is `no_std`; the caller takes the square root.
+    pub fn train_step_batch_monitored<O: Optimizer<[f32]>>(
+        &mut self,
+        opt: &mut O,
+        batch: &[(&[usize], &[usize])],
+        tape: &mut Tape,
+    ) -> (f32, f32) {
         assert!(!batch.is_empty(), "batch must not be empty");
         let n = self.params.len();
         let mut total = vec![0.0f32; n];
@@ -381,8 +393,9 @@ impl TinyLm {
         for t in total.iter_mut() {
             *t *= scale;
         }
+        let grad_sq: f32 = total.iter().map(|g| g * g).sum();
         opt.step(&mut self.params, &total);
-        loss * scale
+        (loss * scale, grad_sq)
     }
 
     /// As [`TinyLm::train_step`], recording on a caller's tape (cleared first).
