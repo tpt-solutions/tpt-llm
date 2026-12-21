@@ -1,5 +1,5 @@
-//! The transformer on the GPU, with activations kept in device memory: a forward pass for
-//! inference ([`GpuLm::logits`]) and a forward and backward pass for training
+//! The transformer, Mamba and RWKV on the GPU, with activations kept in device memory: a forward
+//! pass for inference ([`GpuLm::logits`]) and a forward and backward pass for training
 //! ([`GpuLm::loss_and_grad`]).
 //!
 //! [`GpuLm`] uploads a model's parameters and keeps a gradient buffer next to them. The graph
@@ -10,8 +10,8 @@
 //! Gradients accumulate: each [`GpuLm::loss_and_grad`] call adds `scale` times its gradient to
 //! the buffer. A batch therefore runs one call per sequence, then reads the buffer once.
 //!
-//! Scope: the transformer architecture only. Mamba and RWKV are not lowered, and the tests
-//! compare against the CPU model, which is the reference.
+//! Scope: the transformer, Mamba and RWKV blocks. The tests compare against the CPU model, which
+//! is the reference.
 
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -57,6 +57,26 @@ const MB_ALOG: usize = MB_CB + 1;
 const MB_DSKIP: usize = MB_ALOG + 1;
 const MB_OW: usize = MB_DSKIP + 1;
 const MB_OB: usize = MB_OW + 1;
+
+/// Tensors per RWKV block, in `tensor_shapes` order. The linear layers are a weight at the
+/// listed index and its bias at the next one.
+const RW_BLOCK: usize = 23;
+const RW_LN1: usize = 0;
+const RW_LN2: usize = 1;
+const RW_MIX_K: usize = 2;
+const RW_MIX_V: usize = 3;
+const RW_MIX_R: usize = 4;
+const RW_DECAY: usize = 5;
+const RW_FIRST: usize = 6;
+const RW_CMIX_K: usize = 7;
+const RW_CMIX_R: usize = 8;
+const RW_WK: usize = 9;
+const RW_WV: usize = 11;
+const RW_WR: usize = 13;
+const RW_WO: usize = 15;
+const RW_CK: usize = 17;
+const RW_CV: usize = 19;
+const RW_CR: usize = 21;
 
 /// The address of a kernel argument. The kernel reads the value at this address.
 fn arg<T>(value: &mut T) -> *mut c_void {
@@ -131,11 +151,50 @@ struct MambaActs {
     gated: Buf,
 }
 
+/// Activations of one RWKV block, kept for the backward pass. `T` is the context length and `D`
+/// the width. Each field is `T × D` unless noted.
+#[derive(Debug)]
+struct RwkvActs {
+    x_in: Buf,
+    /// RMSNorm of `x_in`, the time-mix input.
+    u: Buf,
+    /// Token-shifted mixes of `u`, one per time-mix projection.
+    xk: Buf,
+    xv: Buf,
+    xr: Buf,
+    k: Buf,
+    v: Buf,
+    /// `exp(decay)`, the WKV decay rate, `1 × D`.
+    rate: Buf,
+    /// WKV output.
+    wkv: Buf,
+    /// `σ(r)`, the receptance gate.
+    sig_r: Buf,
+    /// `σ(r) · wkv`, the input of the time-mix output projection.
+    gated: Buf,
+    /// `x_in + time_out`, the residual after time mixing.
+    h: Buf,
+    /// RMSNorm of `h`, the channel-mix input.
+    u2: Buf,
+    /// Token-shifted mixes of `u2` for the channel-mix key and receptance.
+    ck_in: Buf,
+    cr_in: Buf,
+    /// Channel-mix key before ReLU.
+    kc_pre: Buf,
+    /// `relu(kc_pre)²`, the input of the channel-mix value projection.
+    relu_sq: Buf,
+    /// Channel-mix value projection output.
+    vc: Buf,
+    /// `σ(rc)`, the channel-mix gate.
+    sig_c: Buf,
+}
+
 /// The activations of one block, whichever architecture it is.
 #[derive(Debug)]
 enum LayerActs {
     Transformer(TransformerActs),
     Mamba(MambaActs),
+    Rwkv(RwkvActs),
 }
 
 /// Everything a forward pass produced that the backward pass needs.
@@ -170,14 +229,9 @@ fn invalid(msg: impl Into<String>) -> CudaError {
 }
 
 impl GpuLm {
-    /// Uploads `model`. Fails for architectures other than the transformer.
+    /// Uploads `model`. Fails only if its parameter layout does not match its configuration.
     pub fn new(device: &Rc<Device>, model: &TinyLm) -> Result<Self, CudaError> {
         let config = model.config();
-        if config.arch == Arch::Rwkv {
-            return Err(invalid(
-                "the GPU forward pass covers the transformer and mamba; rwkv runs on the CPU",
-            ));
-        }
         let mut offset = 0usize;
         let mut tensors = Vec::new();
         for (rows, cols) in tensor_shapes(&config) {
@@ -240,7 +294,8 @@ impl GpuLm {
     fn block_len(&self) -> usize {
         match self.config.arch {
             Arch::Mamba => MB_BLOCK,
-            _ => TR_BLOCK,
+            Arch::Rwkv => RW_BLOCK,
+            Arch::Transformer => TR_BLOCK,
         }
     }
 
@@ -507,7 +562,11 @@ impl GpuLm {
                     x = next;
                     LayerActs::Mamba(acts)
                 }
-                Arch::Rwkv => return Err(invalid("rwkv is not lowered to the GPU")),
+                Arch::Rwkv => {
+                    let (next, acts) = self.rwkv_forward(layer, x, t)?;
+                    x = next;
+                    LayerActs::Rwkv(acts)
+                }
             };
             layers.push(acts);
         }
@@ -729,6 +788,7 @@ impl GpuLm {
             dout = match &saved.layers[layer] {
                 LayerActs::Transformer(acts) => self.transformer_backward(layer, acts, &dout, t)?,
                 LayerActs::Mamba(acts) => self.mamba_backward(layer, acts, &dout, t)?,
+                LayerActs::Rwkv(acts) => self.rwkv_backward(layer, acts, &dout, t)?,
             };
         }
 
@@ -1154,6 +1214,289 @@ impl GpuLm {
         self.add(dout, &dxn, nd)
     }
 
+    /// `x·W + b` for the linear layer whose weight is tensor `index` (`din × dout`), with the
+    /// bias at `index + 1`.
+    fn linear(
+        &self,
+        x: &Buf,
+        index: usize,
+        t: usize,
+        din: usize,
+        dout: usize,
+    ) -> Result<Buf, CudaError> {
+        let y = self.matmul(x.ptr(), index, t, din, dout)?;
+        self.bias_add(&y, index + 1, dout)?;
+        Ok(y)
+    }
+
+    /// Backward of [`Self::linear`]: accumulates the weight and bias gradients, and returns the
+    /// gradient with respect to `x` for upstream `dy` (`t × dout`).
+    fn linear_bwd(
+        &self,
+        x: &Buf,
+        dy: &Buf,
+        index: usize,
+        t: usize,
+        din: usize,
+        dout: usize,
+    ) -> Result<Buf, CudaError> {
+        self.device.gemm_ex(
+            Operand::trans(x.ptr()),
+            Operand::plain(dy.ptr()),
+            self.grad_at(index),
+            (din, t, dout),
+            1.0,
+        )?;
+        self.bias_grad(dy, index + 1, t, dout)?;
+        let dx = self.alloc(t * din)?;
+        self.device.gemm_ex(
+            Operand::plain(dy.ptr()),
+            Operand::trans(self.tensor(index)),
+            dx.ptr(),
+            (t, dout, din),
+            0.0,
+        )?;
+        Ok(dx)
+    }
+
+    /// RWKV token shift: each row becomes `u + mix ⊙ (prev − u)`, where `prev` is the row before
+    /// it (zero for the first row). `mix` is the `1 × d` tensor at `index`.
+    fn shift_mix(&self, u: &Buf, index: usize, t: usize, d: usize) -> Result<Buf, CudaError> {
+        let n = t * d;
+        let out = self.alloc(n)?;
+        launch!(
+            self.device,
+            "shift_mix",
+            blocks_for(n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            u.ptr(),
+            self.tensor(index),
+            out.ptr(),
+            d as i32,
+            n as i32
+        )?;
+        Ok(out)
+    }
+
+    /// Backward of [`Self::shift_mix`]: accumulates the gradient with respect to `u` into `du`,
+    /// and the mix gradient into the gradient of tensor `index`.
+    fn shift_mix_bwd(
+        &self,
+        dy: &Buf,
+        u: &Buf,
+        index: usize,
+        du: &Buf,
+        t: usize,
+        d: usize,
+    ) -> Result<(), CudaError> {
+        let n = t * d;
+        launch!(
+            self.device,
+            "shift_mix_bwd_x",
+            blocks_for(n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dy.ptr(),
+            self.tensor(index),
+            du.ptr(),
+            d as i32,
+            n as i32
+        )?;
+        launch!(
+            self.device,
+            "shift_mix_bwd_mix",
+            blocks_for(d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dy.ptr(),
+            u.ptr(),
+            self.grad_at(index),
+            t as i32,
+            d as i32
+        )
+    }
+
+    /// One RWKV-4 block: `h = x + TimeMix(Norm(x))`, then `h + σ(r_c) · V_c(ReLU(K_c(·))²)`.
+    /// Mirrors `tpt_llm_grad::rwkv_block`.
+    fn rwkv_forward(
+        &self,
+        layer: usize,
+        x_in: Buf,
+        t: usize,
+    ) -> Result<(Buf, RwkvActs), CudaError> {
+        let d = self.config.dim;
+        let nd = t * d;
+        let at = |pos: usize| self.block(layer, pos);
+
+        // Time mixing.
+        let u = self.rms_norm(&x_in, at(RW_LN1), t, d)?;
+        let xk = self.shift_mix(&u, at(RW_MIX_K), t, d)?;
+        let xv = self.shift_mix(&u, at(RW_MIX_V), t, d)?;
+        let xr = self.shift_mix(&u, at(RW_MIX_R), t, d)?;
+        let k = self.linear(&xk, at(RW_WK), t, d, d)?;
+        let v = self.linear(&xv, at(RW_WV), t, d, d)?;
+        let r = self.linear(&xr, at(RW_WR), t, d, d)?;
+        // The WKV decay rate is exp(decay).
+        let rate = self.alloc(d)?;
+        self.unary("exp_out", self.tensor(at(RW_DECAY)), rate.ptr(), d)?;
+        let wkv = self.alloc(nd)?;
+        launch!(
+            self.device,
+            "wkv_fwd",
+            blocks_for(nd, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            k.ptr(),
+            v.ptr(),
+            rate.ptr(),
+            self.tensor(at(RW_FIRST)),
+            wkv.ptr(),
+            d as i32,
+            nd as i32
+        )?;
+        let sig_r = self.alloc(nd)?;
+        self.unary("sigmoid_out", r.ptr(), sig_r.ptr(), nd)?;
+        let gated = self.alloc(nd)?;
+        self.mul(&sig_r, &wkv, &gated, nd)?;
+        let time_out = self.linear(&gated, at(RW_WO), t, d, d)?;
+        let h = self.add(&x_in, &time_out, nd)?;
+
+        // Channel mixing.
+        let u2 = self.rms_norm(&h, at(RW_LN2), t, d)?;
+        let ck_in = self.shift_mix(&u2, at(RW_CMIX_K), t, d)?;
+        let cr_in = self.shift_mix(&u2, at(RW_CMIX_R), t, d)?;
+        let kc_pre = self.linear(&ck_in, at(RW_CK), t, d, d)?;
+        let relu_sq = self.alloc(nd)?;
+        self.unary("relu_sq_out", kc_pre.ptr(), relu_sq.ptr(), nd)?;
+        let vc = self.linear(&relu_sq, at(RW_CV), t, d, d)?;
+        let rc = self.linear(&cr_in, at(RW_CR), t, d, d)?;
+        let sig_c = self.alloc(nd)?;
+        self.unary("sigmoid_out", rc.ptr(), sig_c.ptr(), nd)?;
+        let mixed = self.alloc(nd)?;
+        self.mul(&sig_c, &vc, &mixed, nd)?;
+        let x_out = self.add(&h, &mixed, nd)?;
+        Ok((
+            x_out,
+            RwkvActs {
+                x_in,
+                u,
+                xk,
+                xv,
+                xr,
+                k,
+                v,
+                rate,
+                wkv,
+                sig_r,
+                gated,
+                h,
+                u2,
+                ck_in,
+                cr_in,
+                kc_pre,
+                relu_sq,
+                vc,
+                sig_c,
+            },
+        ))
+    }
+
+    /// Backward of one RWKV block: the gradient with respect to its input, given the gradient
+    /// with respect to its output.
+    fn rwkv_backward(
+        &self,
+        layer: usize,
+        acts: &RwkvActs,
+        dout: &Buf,
+        t: usize,
+    ) -> Result<Buf, CudaError> {
+        let d = self.config.dim;
+        let nd = t * d;
+        let at = |pos: usize| self.block(layer, pos);
+
+        // Channel mixing: x_out = h + σ(rc) · vc.
+        let dvc = self.alloc(nd)?;
+        self.mul(dout, &acts.sig_c, &dvc, nd)?;
+        let dsig_c = self.alloc(nd)?;
+        self.mul(dout, &acts.vc, &dsig_c, nd)?;
+        let drc = self.alloc(nd)?;
+        // The sigmoid derivative is taken from its saved output.
+        self.unary_bwd("sigmoid_bwd", acts.sig_c.ptr(), dsig_c.ptr(), drc.ptr(), nd)?;
+        let dcr_in = self.linear_bwd(&acts.cr_in, &drc, at(RW_CR), t, d, d)?;
+        let drelu_sq = self.linear_bwd(&acts.relu_sq, &dvc, at(RW_CV), t, d, d)?;
+        let dkc_pre = self.alloc(nd)?;
+        self.unary_bwd(
+            "relu_sq_bwd",
+            acts.kc_pre.ptr(),
+            drelu_sq.ptr(),
+            dkc_pre.ptr(),
+            nd,
+        )?;
+        let dck_in = self.linear_bwd(&acts.ck_in, &dkc_pre, at(RW_CK), t, d, d)?;
+        let du2 = self.device.zeros(nd)?;
+        self.shift_mix_bwd(&dck_in, &acts.u2, at(RW_CMIX_K), &du2, t, d)?;
+        self.shift_mix_bwd(&dcr_in, &acts.u2, at(RW_CMIX_R), &du2, t, d)?;
+        let dh_norm = self.rms_norm_bwd(&acts.h, at(RW_LN2), &du2, at(RW_LN2), t, d)?;
+        let dh = self.add(dout, &dh_norm, nd)?;
+
+        // Time mixing: h = x + W_o(σ(r) · wkv).
+        let dgated = self.linear_bwd(&acts.gated, &dh, at(RW_WO), t, d, d)?;
+        let dsig_r = self.alloc(nd)?;
+        self.mul(&dgated, &acts.wkv, &dsig_r, nd)?;
+        let dwkv = self.alloc(nd)?;
+        self.mul(&dgated, &acts.sig_r, &dwkv, nd)?;
+        let dr = self.alloc(nd)?;
+        self.unary_bwd("sigmoid_bwd", acts.sig_r.ptr(), dsig_r.ptr(), dr.ptr(), nd)?;
+        let dxr = self.linear_bwd(&acts.xr, &dr, at(RW_WR), t, d, d)?;
+
+        // WKV: dk and dv per position, the decay rate's gradient, and the bonus's gradient, which
+        // goes straight into the gradient buffer. dk, dv and drate accumulate, so they start at 0.
+        let dk = self.device.zeros(nd)?;
+        let dv = self.device.zeros(nd)?;
+        let drate = self.device.zeros(d)?;
+        launch!(
+            self.device,
+            "wkv_bwd",
+            blocks_for(d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            acts.k.ptr(),
+            acts.v.ptr(),
+            acts.rate.ptr(),
+            self.tensor(at(RW_FIRST)),
+            dwkv.ptr(),
+            dk.ptr(),
+            dv.ptr(),
+            drate.ptr(),
+            self.grad_at(at(RW_FIRST)),
+            t as i32,
+            d as i32
+        )?;
+        // rate = exp(decay), so d(decay) = d(rate) · rate.
+        launch!(
+            self.device,
+            "exp_bwd_acc",
+            blocks_for(d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            drate.ptr(),
+            acts.rate.ptr(),
+            self.grad_at(at(RW_DECAY)),
+            d as i32
+        )?;
+
+        // The key, value and receptance projections, and the token shift back to u.
+        let dxk = self.linear_bwd(&acts.xk, &dk, at(RW_WK), t, d, d)?;
+        let dxv = self.linear_bwd(&acts.xv, &dv, at(RW_WV), t, d, d)?;
+        let du = self.device.zeros(nd)?;
+        self.shift_mix_bwd(&dxk, &acts.u, at(RW_MIX_K), &du, t, d)?;
+        self.shift_mix_bwd(&dxv, &acts.u, at(RW_MIX_V), &du, t, d)?;
+        self.shift_mix_bwd(&dxr, &acts.u, at(RW_MIX_R), &du, t, d)?;
+        let dx_norm = self.rms_norm_bwd(&acts.x_in, at(RW_LN1), &du, at(RW_LN1), t, d)?;
+        self.add(&dh, &dx_norm, nd)
+    }
+
     /// Element-wise backward kernel `name`: `dx = f'(pre) · dy` over `n` values.
     fn unary_bwd(
         &self,
@@ -1430,25 +1773,47 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn rwkv_is_not_lowered_yet() {
-        let Some(dev) = device_or_skip() else { return };
-        let model = TinyLm::new(
+    fn rwkv(vocab: usize, dim: usize, layers: usize) -> TinyLm {
+        TinyLm::new(
             LmConfig {
-                vocab: 10,
-                dim: 8,
+                vocab,
+                dim,
                 heads: 1,
-                hidden: 8,
+                hidden: dim,
                 state: 2,
-                layers: 1,
+                layers,
                 arch: Arch::Rwkv,
             },
-            1,
+            13,
+        )
+    }
+
+    #[test]
+    fn rwkv_logits_match_the_cpu_model() {
+        let Some(dev) = device_or_skip() else { return };
+        let model = rwkv(30, 16, 2);
+        let ids: Vec<usize> = (0..20).map(|i| (i * 7 + 1) % 30).collect();
+        let want = model.logits(&ids);
+        let got = GpuLm::new(&dev, &model).unwrap().logits(&ids).unwrap();
+        let (diff, scale) = max_diff(&got, &want);
+        assert!(
+            scale > 1e-2,
+            "logits too small to be a meaningful check (scale {scale})"
         );
-        assert!(matches!(
-            GpuLm::new(&dev, &model),
-            Err(CudaError::Invalid(_))
-        ));
+        assert!(
+            diff <= 1e-3 * scale.max(1.0),
+            "rwkv logits differ by {diff} at scale {scale}"
+        );
+    }
+
+    #[test]
+    fn rwkv_gradients_match_the_cpu() {
+        check_model_grads(&rwkv(30, 16, 2), 12);
+    }
+
+    #[test]
+    fn rwkv_single_layer_gradients_match_the_cpu() {
+        check_model_grads(&rwkv(20, 8, 1), 9);
     }
 
     fn mamba(vocab: usize, dim: usize, state: usize, layers: usize) -> TinyLm {

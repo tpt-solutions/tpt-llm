@@ -10,10 +10,8 @@
 pub const KERNEL_NAMES: &[&str] = &[
     "embed_gather",
     "rms_norm",
-    "gelu_inplace",
     "add_into",
     "bias_add",
-    "causal_attention",
     "gelu_out",
     "gelu_bwd",
     "bias_grad",
@@ -40,6 +38,17 @@ pub const KERNEL_NAMES: &[&str] = &[
     "scan_fwd",
     "scan_bwd",
     "reduce_over_d",
+    "shift_mix",
+    "shift_mix_bwd_x",
+    "shift_mix_bwd_mix",
+    "exp_out",
+    "exp_bwd_acc",
+    "sigmoid_out",
+    "sigmoid_bwd",
+    "relu_sq_out",
+    "relu_sq_bwd",
+    "wkv_fwd",
+    "wkv_bwd",
 ];
 
 /// Threads per block for the row kernels. Must be a power of two (rms_norm reduces by halving).
@@ -80,16 +89,6 @@ extern "C" __global__ void rms_norm(const float* x, const float* gain, float* y,
     }
 }
 
-// Tanh-approximated GELU, in place. Matches tpt_llm_grad::gelu.
-extern "C" __global__ void gelu_inplace(float* x, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float c = 0.7978845608f; // sqrt(2 / pi)
-        float v = x[i];
-        x[i] = 0.5f * v * (1.0f + tanhf(c * (v + 0.044715f * v * v * v)));
-    }
-}
-
 // out = a + b, element-wise. out may alias a.
 extern "C" __global__ void add_into(const float* a, const float* b, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -106,54 +105,6 @@ extern "C" __global__ void bias_add(float* x, const float* bias, int cols, int n
     }
 }
 
-// Multi-head causal attention. One thread per (query position i, head h): position i attends to
-// positions 0..=i within head h's `dim / heads` columns. Matches tpt_llm_grad::Tape::causal_attention
-// on each head slice. Launch with t * heads threads in total.
-extern "C" __global__ void causal_attention(const float* q, const float* k, const float* v,
-                                            float* out, int t, int dim, int heads) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= t * heads) {
-        return;
-    }
-    const int i = idx / heads;
-    const int h = idx % heads;
-    const int hd = dim / heads;
-    const int off = h * hd;
-    const float scale = 1.0f / sqrtf((float)hd);
-
-    // Pass 1: the largest score, for a stable softmax.
-    float mx = -3.402823466e38f;
-    for (int j = 0; j <= i; j++) {
-        float dot = 0.0f;
-        for (int c = 0; c < hd; c++) {
-            dot += q[i * dim + off + c] * k[j * dim + off + c];
-        }
-        mx = fmaxf(mx, dot * scale);
-    }
-    // Pass 2: the normaliser.
-    float sum = 0.0f;
-    for (int j = 0; j <= i; j++) {
-        float dot = 0.0f;
-        for (int c = 0; c < hd; c++) {
-            dot += q[i * dim + off + c] * k[j * dim + off + c];
-        }
-        sum += expf(dot * scale - mx);
-    }
-    // Pass 3: the weighted sum of values.
-    for (int c = 0; c < hd; c++) {
-        out[i * dim + off + c] = 0.0f;
-    }
-    for (int j = 0; j <= i; j++) {
-        float dot = 0.0f;
-        for (int c = 0; c < hd; c++) {
-            dot += q[i * dim + off + c] * k[j * dim + off + c];
-        }
-        float p = expf(dot * scale - mx) / sum;
-        for (int c = 0; c < hd; c++) {
-            out[i * dim + off + c] += p * v[j * dim + off + c];
-        }
-    }
-}
 // out = gelu(in), out-of-place (the training forward keeps the pre-activation).
 extern "C" __global__ void gelu_out(const float* in, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -292,7 +243,7 @@ extern "C" __global__ void embed_bwd(const float* dx, const int* ids, float* dta
 }
 
 // Attention probabilities for the backward pass, stored per head as probs[h, i, j] (zero for
-// j > i). One thread per (query position i, head h). Same arithmetic as causal_attention.
+// j > i). One thread per (query position i, head h). Same arithmetic as the CPU causal attention.
 extern "C" __global__ void attn_probs(const float* q, const float* k, float* probs, int t, int dim,
                                       int heads) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -644,5 +595,172 @@ extern "C" __global__ void reduce_over_d(const float* part, float* out, int t, i
         acc += part[((size_t)dd * t + tt) * n + nn];
     }
     out[i] = acc;
+}
+
+// RWKV token shift mix: out = u + mix ⊙ (prev − u), where prev is the previous row of u (zero
+// for row 0). `d` is the width and `n` the number of elements, T × d.
+extern "C" __global__ void shift_mix(const float* u, const float* mix, float* out, int d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int c = i % d;
+        float prev = i >= d ? u[i - d] : 0.0f;
+        out[i] = u[i] + mix[c] * (prev - u[i]);
+    }
+}
+
+// du += gradient of shift_mix with respect to u. Element i feeds out[i] (weight 1 − mix) and
+// out[i + d] (weight mix), so this gathers both. Accumulates.
+extern "C" __global__ void shift_mix_bwd_x(const float* dy, const float* mix, float* du, int d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int c = i % d;
+        float g = dy[i] * (1.0f - mix[c]);
+        if (i + d < n) {
+            g += dy[i + d] * mix[c];
+        }
+        du[i] += g;
+    }
+}
+
+// dmix[c] += sum over all rows t of dy[t, c] · (prev − u[t, c]), where prev is u[t − 1, c] and
+// zero for t = 0 (row 0 still depends on mix, through −u[0]). One thread per column, in fixed row
+// order, so the sum is reproducible. Accumulates.
+extern "C" __global__ void shift_mix_bwd_mix(const float* dy, const float* u, float* dmix,
+                                             int t, int d) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int tt = 0; tt < t; tt++) {
+        float prev = tt >= 1 ? u[(tt - 1) * d + c] : 0.0f;
+        acc += dy[tt * d + c] * (prev - u[tt * d + c]);
+    }
+    dmix[c] += acc;
+}
+
+// out = exp(in), element-wise.
+extern "C" __global__ void exp_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = expf(in[i]);
+    }
+}
+
+// grad += dy · y, the chain rule through y = exp(x). Accumulates.
+extern "C" __global__ void exp_bwd_acc(const float* dy, const float* y, float* grad, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        grad[i] += dy[i] * y[i];
+    }
+}
+
+// out = sigmoid(in), element-wise.
+extern "C" __global__ void sigmoid_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = 1.0f / (1.0f + expf(-in[i]));
+    }
+}
+
+// dx = dy · y · (1 − y), where y = sigmoid(x) is the saved output.
+extern "C" __global__ void sigmoid_bwd(const float* y, const float* dy, float* dx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dx[i] = dy[i] * y[i] * (1.0f - y[i]);
+    }
+}
+
+// out = relu(in)², element-wise (the RWKV channel-mix activation).
+extern "C" __global__ void relu_sq_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float r = fmaxf(in[i], 0.0f);
+        out[i] = r * r;
+    }
+}
+
+// dx = dy · 2·pre for pre > 0, else 0. The derivative of relu(pre)².
+extern "C" __global__ void relu_sq_bwd(const float* pre, const float* dy, float* dx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dx[i] = pre[i] > 0.0f ? 2.0f * pre[i] * dy[i] : 0.0f;
+    }
+}
+
+// The WKV logit of position j for query position tt in channel c (see tpt_llm_grad's wkv):
+// k[j] − (tt − 1 − j)·rate for j < tt, and first + k[tt] for j = tt.
+__device__ float wkv_logit(const float* k, const float* first, const float* rate, int tt, int j,
+                           int c, int d) {
+    if (j == tt) {
+        return first[c] + k[tt * d + c];
+    }
+    return k[j * d + c] - (float)(tt - 1 - j) * rate[c];
+}
+
+// WKV forward, one thread per output element (t, c): a max-subtracted softmax over j ≤ t of the
+// logits, then the weighted sum of v. Matches tpt_llm_grad::Tape::wkv.
+extern "C" __global__ void wkv_fwd(const float* k, const float* v, const float* rate,
+                                   const float* first, float* out, int d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    int tt = i / d;
+    int c = i % d;
+    float mx = -3.402823466e38f;
+    for (int j = 0; j <= tt; j++) {
+        mx = fmaxf(mx, wkv_logit(k, first, rate, tt, j, c, d));
+    }
+    float sum = 0.0f;
+    float acc = 0.0f;
+    for (int j = 0; j <= tt; j++) {
+        float e = expf(wkv_logit(k, first, rate, tt, j, c, d) - mx);
+        sum += e;
+        acc += e * v[j * d + c];
+    }
+    out[i] = acc / sum;
+}
+
+// WKV backward, one thread per channel c, looping over the query positions tt in order. The
+// thread owns column c of dk and dv and the scalars drate[c] and dfirst[c], so nothing races and
+// the sums run in a fixed order. Everything accumulates (+=), so dk, dv and drate must be zeroed
+// by the caller. dfirst is the gradient of the bonus, and drate that of the decay rate.
+extern "C" __global__ void wkv_bwd(const float* k, const float* v, const float* rate,
+                                   const float* first, const float* dy, float* dk, float* dv,
+                                   float* drate, float* dfirst, int t, int d) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d) {
+        return;
+    }
+    for (int tt = 0; tt < t; tt++) {
+        float g_out = dy[tt * d + c];
+        float mx = -3.402823466e38f;
+        for (int j = 0; j <= tt; j++) {
+            mx = fmaxf(mx, wkv_logit(k, first, rate, tt, j, c, d));
+        }
+        float sum = 0.0f;
+        for (int j = 0; j <= tt; j++) {
+            sum += expf(wkv_logit(k, first, rate, tt, j, c, d) - mx);
+        }
+        // dL/dπ_j = g_out · v[j]; the softmax derivative needs their π-weighted mean.
+        float dot = 0.0f;
+        for (int j = 0; j <= tt; j++) {
+            float p = expf(wkv_logit(k, first, rate, tt, j, c, d) - mx) / sum;
+            dot += p * g_out * v[j * d + c];
+        }
+        for (int j = 0; j <= tt; j++) {
+            float p = expf(wkv_logit(k, first, rate, tt, j, c, d) - mx) / sum;
+            float gj = g_out * v[j * d + c];
+            float dl = p * (gj - dot);
+            dv[j * d + c] += p * g_out;
+            dk[j * d + c] += dl;
+            if (j == tt) {
+                dfirst[c] += dl;
+            } else {
+                drate[c] += -(float)(tt - 1 - j) * dl;
+            }
+        }
+    }
 }
 "#;

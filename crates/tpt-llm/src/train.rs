@@ -504,9 +504,9 @@ fn train_lm(
     if let Some(state) = adam_state {
         opt.load_state(state);
     }
-    // `--gpu` on a transformer or Mamba also runs the forward and backward pass on the device.
-    // RWKV, and the CPU, keep the host gradient.
-    let gpu_lm = if use_gpu && matches!(config.arch, Arch::Transformer | Arch::Mamba) {
+    // `--gpu` runs the forward and backward pass on the device, for every architecture. Without
+    // it the CPU tape computes the gradient.
+    let gpu_lm = if use_gpu {
         match gpu_model(&model) {
             Ok(g) => Some(g),
             Err(e) => return Ok((usage_out(&e), None)),

@@ -1033,5 +1033,51 @@ fn train_gpu_mamba_is_reproducible() {
         return;
     };
     let second = run("b").expect("the second run has the device the first run had");
-    assert_eq!(first, second, "GPU Mamba training metrics differ between runs");
+    assert_eq!(
+        first, second,
+        "GPU Mamba training metrics differ between runs"
+    );
+}
+
+#[test]
+fn train_gpu_rwkv_is_reproducible() {
+    let dir = scratch("train-gpu-rwkv");
+    let shard = build_shard(&dir, 20);
+    let run = |name: &str| {
+        let metrics = dir.join(format!("{name}.csv"));
+        let out = run(&args(&[
+            "train",
+            shard.to_str().unwrap(),
+            "--arch",
+            "rwkv",
+            "--dim",
+            "16",
+            "--layers",
+            "1",
+            "--ctx",
+            "16",
+            "--steps",
+            "6",
+            "--batch",
+            "2",
+            "--gpu",
+            "--metrics",
+            metrics.to_str().unwrap(),
+        ]))
+        .unwrap();
+        if out.status != 0 && std::env::var("TPT_GPU_REQUIRED").as_deref() != Ok("1") {
+            return None;
+        }
+        ok(out);
+        Some(fs::read(&metrics).unwrap())
+    };
+    let Some(first) = run("a") else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    let second = run("b").expect("the second run has the device the first run had");
+    assert_eq!(
+        first, second,
+        "GPU RWKV training metrics differ between runs"
+    );
 }
