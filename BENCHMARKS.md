@@ -108,3 +108,14 @@ falling at the end, so the model is undertrained for its size. No checkpoint is 
 GPU path, same model, 40 steps (`--gpu`, local tpt-gpu patch): 18 min 30 s, 0 CPU fallbacks,
 about 5x slower than the CPU for this model. Each matmul copies its weights to the GPU, so
 keeping weights on the device is the likely fix.
+
+GPU training, same model and settings (`train --gpu`, `target/gpu-run/run.toml`, RTX 3050, 6000
+steps, batch 8, lr 0.001, seed 1, 2% validation split): 35 min wall time, forward and backward
+on the GPU, AdamW on the host. Train loss 7.80 → 4.92 (one batch per step), validation loss 7.96
+at step 1 and 4.95 at step 6000 (perplexity 142; uniform guess 7.62). Peak gradient norm 81.7,
+0 rollbacks. The CPU figure above is 200 steps in 13 m 56 s, about 7 hours for 6000 steps at the
+same rate. Replaying the manifest on the GPU reproduces all 6000 steps and the parameter hash
+(`0xf7779d1aeba18fe2`) exactly. Validation loss moves between checkpoints (4.56 to 5.0 over the
+run), so one run does not show the final loss. The earlier CPU run reached 4.88 after resuming
+from its step-3000 checkpoint, a different trajectory, so the two runs are not directly
+comparable.

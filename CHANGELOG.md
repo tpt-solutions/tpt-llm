@@ -1,5 +1,22 @@
 # Changelog
 ## Unreleased
+- tpt-llm-gpu: `GpuLm` runs the transformer forward pass on the GPU with activations kept in device memory. Kernels are CUDA C compiled at runtime with NVRTC; the driver, NVRTC and cuBLAS are loaded at runtime, so nothing is linked at build time. Logits match `TinyLm::logits` (tests pass on an RTX 3050). Forward pass for the 8.7M training shape: 22 ms on the GPU vs 166 ms on the CPU (7.5×, release build). Backward pass on the GPU as well (`GpuLm::loss_and_grad`, gradients checked per tensor against the CPU, bit-reproducible). `tpt-llm train --gpu --arch transformer` runs the forward and backward pass on the device; AdamW stays on the host. Mamba and RWKV are not lowered yet.
+- tpt-llm CLI: validation on `train --gpu` uses the GPU forward pass too. Before this, validation used the matmul-only path, which made a GPU run much slower than its training steps.
+- tpt-llm CLI: `train --gpu` for `--arch transformer` runs the forward and backward pass on the GPU. Manifests from GPU runs replay only in a build with `--features gpu`, and they match other GPU runs, not CPU runs, bit for bit.
+- tpt-llm CLI: `generate --gpu` runs the transformer forward pass on the GPU (needs `--features gpu`). Greedy output matches the CPU.
+- tpt-llm-gpu: `TPT_GPU_REQUIRED=1` makes GPU tests fail when no device is present, instead of skipping.
+- patches: `patches/tpt-gpu-no-silent-zeros.patch` makes tpt-gpu's elementwise GELU/ReLU/SiLU compute real values (they returned zeros) and makes the stubs return errors. Generated against tpt-gpu `e55071e`.
+- tpt-llm CLI: new commands `shard info`, `verify`, `report`, `estimate`, `init` and `--version`.
+- tpt-llm CLI: checkpoint format 2 records the shard checksum and a tokenizer fingerprint. Resuming on a different shard is refused unless `--force-shard` is given; `generate` refuses a tokenizer the model was not trained with. Format 1 checkpoints are no longer readable.
+- tpt-llm CLI: `shard build` writes `<out>.card.json` (input file hashes, shard facts, `--license`).
+- tpt-llm CLI: the metrics CSV has an `event` column; rollbacks are recorded in it.
+- tpt-llm CLI: `--flag=value` is accepted; unknown flags suggest the nearest known flag; `--config=FILE` works.
+- CI: the Windows job runs the quickstart and replays `examples/golden/windows.json`. CI builds use `--locked`. The unused wasm target is removed. A weekly benchmark job keeps its timings as an artifact.
+- Release: Windows archives are `.zip`; every release has SHA-256 sums.
+- Repository: `justfile` with `check`, `quickstart`, `build` and `bench`; `docs/cookbook.md`; the quickstart ends with `verify` and `replay`.
+- CI: a Windows job runs `cargo test --workspace`; the Ubuntu job runs the quickstart script as a smoke test.
+- Release: `release.yml` builds and attaches archives for `v*` tags. It has not run yet, because no tag has been pushed.
+- Dependabot checks Cargo and GitHub Actions dependencies weekly.
 - tpt-llm-data: MinHash stores 32 bits per signature slot instead of 64, halving the memory per kept document; keep decisions are unchanged on the probe corpus.
 - tpt-llm-grad: Mamba and RWKV cross-checks against tpt-llm-model now run two sizes each.
 - Benchmarks: `examples/update-benchmarks.sh` regenerates the token, data and training timing tables in BENCHMARKS.md from fresh runs.
