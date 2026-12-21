@@ -75,7 +75,7 @@ Each file in `examples/configs/` is listed here with what it did on one machine:
 | `rwkv.toml` | CPU | 6.27 → 0.03 | 18.98 | 2.9 s |
 | `transformer-gpu.toml` | GPU | 6.69 → 0.03 | 11.29 | 158 s |
 
-The uniform guess is 6.24. Every validation loss in the table is above it. That is expected for this tiny sample corpus, which the models memorise. The configs are pipeline checks. For quality, train on a real corpus with `examples/fetch-gutenberg.sh`. The GPU row needs a build with `--features gpu,cuda` and the upstream fixes described in `crates/tpt-llm-gpu/README.md`. Each config file repeats its own entry at the top.
+The uniform guess is 6.24. Every validation loss in the table is above it. That is expected for this tiny sample corpus, which the models memorise. The configs are pipeline checks. For quality, train on a real corpus with `examples/fetch-gutenberg.sh`. The GPU row needs a build with `--features gpu,cuda` and the tpt-gpu commit that `Cargo.lock` pins (see `crates/tpt-llm-gpu/README.md`). Each config file repeats its own entry at the top.
 
 ## Starter project
 

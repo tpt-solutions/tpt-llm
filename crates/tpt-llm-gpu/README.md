@@ -16,41 +16,17 @@ Part of the tpt-llm workspace. Status: experimental. Depends on a git dependency
 |---|---|
 | `cuda` | Enables the CUDA path through `tpt-gpu-primitives/cuda`. Without it, `detect()` returns `None`. |
 
-## Upstream fixes required
+## Upstream
 
-At tpt-gpu commit `849117b` the `cuda` path does not work on this machine. Three changes are needed, and they are in [`patches/tpt-gpu-cuda-fixes.patch`](../../patches/tpt-gpu-cuda-fixes.patch):
+`Cargo.lock` pins tpt-gpu to commit `2bc5d7a` on master. That commit carries the three CUDA fixes that used to live in `patches/tpt-gpu-cuda-fixes.patch`: `dynlink` declared before `cuda`, the primary context, and device pointers for cuBLAS. It also carries the fixes for the attention, conv2d and conv3d vendor paths and for gemm with `beta` set (C was never uploaded). No local `[patch]` is needed. Build with `--features cuda`.
 
-1. `dynlink` must be declared before `cuda`, because of the `sym!` macro.
-2. The backend must use the device's primary context. cuBLAS fails with a separately created context.
-3. `cublasSgemm` must receive device pointers, not host pointers.
-
-A fourth set of fixes is not in that patch. It covers the attention, conv2d and conv3d vendor paths, and the gemm path when `beta` is not zero (C was never uploaded). They are committed on the local tpt-gpu branch `fix/cuda-device-buffers` (commit `80ba6bc`, on top of `e55071e`). They are not pushed upstream yet. `GpuMatmul` calls tpt-gpu's gemm with `beta = 0`, so the gemm part of the fourth set does not change it. `GpuLm` has its own cuBLAS wrapper and does not call tpt-gpu at all. The attention and conv tests upstream do need the fourth set.
-
-Until these land upstream, apply the patch to a local copy of tpt-gpu and point a `[patch]` entry at it:
-
-```sh
-git clone https://github.com/tpt-solutions/tpt-gpu ../tpt-gpu
-cd ../tpt-gpu
-git checkout 849117b
-git apply ../tpt-llm/patches/tpt-gpu-cuda-fixes.patch
-```
-
-Then, in the tpt-llm workspace `Cargo.toml`, add a patch entry that points at the local copy:
-
-```toml
-[patch."https://github.com/tpt-solutions/tpt-gpu"]
-tpt-gpu-primitives = { path = "../tpt-gpu/crates/tpt-gpu-primitives" }
-```
-
-Build with `--features cuda`. Remove the patch entry once the fixes are merged upstream.
-
-The patch was checked against commit `849117b`: it applies cleanly, and `cargo check -p tpt-gpu-primitives --features cuda` passes on the patched tree. That check compiles the code; it does not run a GPU.
+`GpuMatmul` calls tpt-gpu's gemm with `beta = 0`. `GpuLm` has its own cuBLAS wrapper and does not call tpt-gpu at all.
 
 ## Verification
 
-On an RTX 3050, the GEMM result matched the CPU result with a maximum error of 4e-7 after the patch was applied. The `cuda` gemm tests pass. Attention and conv2d/conv3d vendor-path tests still fail; see `TODO.md`.
+On an RTX 3050, the GEMM result matched the CPU result with a maximum error of 4e-7. With the pinned tpt-gpu, the `cuda` tests of tpt-gpu-primitives pass (96 and 20, single-threaded), and so do the tpt-llm GPU suites.
 
-End to end: `tpt-llm train --config examples/configs/transformer-gpu.toml` with `--features cuda` and the patch applied ran 1000 steps on the RTX 3050 with 0 matmul fallbacks to the CPU. Train loss fell from 6.69 to 0.034; the run took about 15 minutes wall time. That is one run, not a benchmark, and it was not timed against the CPU in the same session.
+End to end: `tpt-llm train --config examples/configs/transformer-gpu.toml` with `--features cuda` ran 1000 steps on the RTX 3050 with 0 matmul fallbacks to the CPU. Train loss fell from 6.69 to 0.034; the run took about 15 minutes wall time. That is one run, not a benchmark, and it was not timed against the CPU in the same session.
 
 ## Usage
 

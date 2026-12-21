@@ -5,7 +5,7 @@
 # the uniform guess. Use a real corpus (examples/fetch-gutenberg.sh) to judge quality.
 # The transformer config with matrix products on the GPU. Needs a build with the gpu
 # feature, for example: cargo run -p tpt-llm --features gpu -- train --config ...
-# The CUDA path also needs the upstream fixes in patches/ (see crates/tpt-llm-gpu/README.md).
+# The CUDA path needs tpt-gpu with the CUDA fixes; Cargo.lock pins it (see crates/tpt-llm-gpu/README.md).
 shard = "target/quickstart/sample.tpts"
 arch = "transformer"
 dim = 320

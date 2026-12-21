@@ -12,7 +12,7 @@ keywords = ["llm", "gpu", "cuda", "matmul", "cublas"]
 categories = ["science", "hardware-support"]
 
 [features]
-# Needs the upstream CUDA fixes in patches/tpt-gpu-cuda-fixes.patch (see the crate docs).
+# Needs tpt-gpu master with the CUDA fixes; Cargo.lock pins the commit that has them.
 cuda = ["tpt-gpu-primitives/cuda"]
 
 [dependencies]

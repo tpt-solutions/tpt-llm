@@ -5,15 +5,10 @@
 //! build step is needed. Without the `cuda` feature, or without a usable device,
 //! [`GpuMatmul::detect`] returns `None` and callers use `tpt_llm_model::CpuBackend`.
 //!
-//! # Upstream fixes
-//! At tpt-gpu `849117b` the `cuda` path does not work on this machine. It needs three
-//! changes, which are in `patches/tpt-gpu-cuda-fixes.patch` in this repository:
-//! `dynlink` must be declared before `cuda` (the `sym!` macro), the backend must use
-//! the device's primary context (cuBLAS fails with a separately created context), and
-//! `cublasSgemm` must receive device pointers, not host pointers. Until those land
-//! upstream, apply the patch to a fork and point a `[patch]` entry at it.
-//! `patches/tpt-gpu-no-silent-zeros.patch` (against `e55071e`) also stops tpt-gpu's elementwise
-//! kernels from returning zeros silently.
+//! # Upstream
+//! `Cargo.lock` pins tpt-gpu to commit `2bc5d7a` on master, which carries the CUDA fixes this
+//! backend needs: the primary context, device pointers for cuBLAS, and the attention, conv and
+//! gemm vendor paths. No local `[patch]` is needed.
 //!
 //! # Transformer forward and backward pass
 //! [`GpuLm`] does not use tpt-gpu's kernels. It runs the forward and backward pass with its own
