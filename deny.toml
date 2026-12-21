@@ -52,5 +52,4 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/tpt-solutions/tpt-gpu",
     "https://github.com/tpt-solutions/tpt-crucible",
-    "https://github.com/tpt-solutions/tpt-anima",
 ]
