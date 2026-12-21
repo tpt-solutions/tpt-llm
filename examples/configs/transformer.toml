@@ -1,3 +1,8 @@
+# Gallery entry, measured on Intel Core i5-13500, 16 GB RAM, Windows 11 Home (GPU rows: NVIDIA GeForce RTX 3050, driver 610.88).
+# Device: CPU. Training loss: 6.30 → 0.67 (first to last logged step).
+# Validation loss 11.25 (the uniform guess is 6.24); wall time 0.9 s for the whole run.
+# On this tiny sample corpus the model memorises the text, so validation loss is above
+# the uniform guess. Use a real corpus (examples/fetch-gutenberg.sh) to judge quality.
 # Small causal transformer on the quickstart shard. Note: the sample corpus is tiny, so the
 # model memorises it and validation loss rises after a few dozen steps. That is expected
 # for a pipeline check; use a real corpus (examples/fetch-gutenberg.sh) for quality.

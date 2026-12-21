@@ -1,0 +1,20 @@
+[package]
+name = "tpt-llm-wasm"
+description = "WebAssembly build of the tpt-llm training and sampling path, for the browser playground."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tpt-llm-grad = { workspace = true }
+tpt-llm-opt = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,3 +1,8 @@
+# Gallery entry, measured on Intel Core i5-13500, 16 GB RAM, Windows 11 Home (GPU rows: NVIDIA GeForce RTX 3050, driver 610.88).
+# Device: GPU (RTX 3050), --features gpu,cuda. Training loss: 6.69 → 0.03 (first to last logged step).
+# Validation loss 11.29 (the uniform guess is 6.24); wall time 158 s for the whole run.
+# On this tiny sample corpus the model memorises the text, so validation loss is above
+# the uniform guess. Use a real corpus (examples/fetch-gutenberg.sh) to judge quality.
 # The transformer config with matrix products on the GPU. Needs a build with the gpu
 # feature, for example: cargo run -p tpt-llm --features gpu -- train --config ...
 # The CUDA path also needs the upstream fixes in patches/ (see crates/tpt-llm-gpu/README.md).

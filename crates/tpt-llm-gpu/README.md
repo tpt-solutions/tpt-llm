@@ -24,6 +24,8 @@ At tpt-gpu commit `849117b` the `cuda` path does not work on this machine. Three
 2. The backend must use the device's primary context. cuBLAS fails with a separately created context.
 3. `cublasSgemm` must receive device pointers, not host pointers.
 
+A fourth set of fixes is not in that patch. It covers the attention, conv2d and conv3d vendor paths, and the gemm path when `beta` is not zero (C was never uploaded). They are committed on the local tpt-gpu branch `fix/cuda-device-buffers` (commit `80ba6bc`, on top of `e55071e`). They are not pushed upstream yet. `GpuMatmul` calls tpt-gpu's gemm with `beta = 0`, so the gemm part of the fourth set does not change it. `GpuLm` has its own cuBLAS wrapper and does not call tpt-gpu at all. The attention and conv tests upstream do need the fourth set.
+
 Until these land upstream, apply the patch to a local copy of tpt-gpu and point a `[patch]` entry at it:
 
 ```sh

@@ -379,6 +379,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-llm-wasm"
+version = "0.1.0"
+dependencies = [
+ "tpt-llm-grad",
+ "tpt-llm-opt",
+]
+
+[[package]]
 name = "trybuild"
 version = "1.0.128"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -12,6 +12,7 @@ members = [
     "crates/tpt-llm-rt",
     "crates/tpt-llm-gpu",
     "crates/tpt-llm-grad",
+    "crates/tpt-llm-wasm",
 ]
 
 [workspace.package]

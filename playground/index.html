@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tpt-llm playground</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    p.lede { margin-top: 0; opacity: 0.8; }
+    label { display: block; font-weight: 600; margin-top: 1rem; }
+    textarea, input[type="text"], input[type="number"] {
+      width: 100%; box-sizing: border-box; font: inherit; padding: 0.5rem;
+    }
+    textarea { min-height: 8rem; font-family: ui-monospace, monospace; }
+    .row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-top: 0.75rem; }
+    button {
+      font: inherit; padding: 0.5rem 1rem; cursor: pointer;
+    }
+    button:disabled { cursor: default; opacity: 0.5; }
+    #status { margin-top: 1rem; min-height: 1.5rem; }
+    #output {
+      white-space: pre-wrap; word-wrap: break-word; padding: 0.75rem;
+      border: 1px solid currentColor; border-radius: 0.25rem; min-height: 6rem; opacity: 0.95;
+    }
+    .note { font-size: 0.9rem; opacity: 0.75; }
+  </style>
+</head>
+<body>
+  <h1>tpt-llm playground</h1>
+  <p class="lede">A small character-level transformer, trained in your browser and run through WebAssembly. Nothing is uploaded.</p>
+
+  <label for="corpus">Training text</label>
+  <textarea id="corpus" spellcheck="false">Twinkle, twinkle, little star,
+How I wonder what you are!
+Up above the world so high,
+Like a diamond in the sky.
+Twinkle, twinkle, little star,
+How I wonder what you are!</textarea>
+  <p class="note">The model learns one character at a time from this text, so short texts with a repeated style work best. It needs more than 32 characters and at least two different ones.</p>
+
+  <div class="row">
+    <label for="steps" style="margin-top:0">Training steps</label>
+    <input id="steps" type="number" min="50" max="5000" step="50" value="800" style="width:7rem">
+    <button id="train" type="button" disabled>Build and train</button>
+  </div>
+
+  <div id="status" role="status" aria-live="polite">Loading the model…</div>
+
+  <label for="prompt">Prompt</label>
+  <input id="prompt" type="text" value="Twinkle" spellcheck="false">
+
+  <div class="row">
+    <label for="temp" style="margin-top:0">Temperature</label>
+    <input id="temp" type="range" min="0" max="1.5" step="0.05" value="0.8">
+    <span id="tempValue">0.80</span>
+    <label for="count" style="margin-top:0">Characters</label>
+    <input id="count" type="number" min="10" max="1000" step="10" value="200" style="width:6rem">
+    <button id="generate" type="button" disabled>Generate</button>
+  </div>
+
+  <p class="label" style="font-weight:600; margin-top:1.5rem; margin-bottom:0.25rem">Output</p>
+  <div id="output" aria-live="polite"></div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const status = (text) => { el("status").textContent = text; };
+    let wasm = null;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    // Copies a string into the module's memory and returns its address and length.
+    function pass(text) {
+      const data = encoder.encode(text);
+      const ptr = wasm.alloc(data.length);
+      new Uint8Array(wasm.memory.buffer, ptr, data.length).set(data);
+      return { ptr, len: data.length };
+    }
+
+    function readOutput() {
+      const ptr = wasm.out_ptr();
+      const len = wasm.out_len();
+      return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+    }
+
+    function setBusy(busy) {
+      el("train").disabled = busy || !wasm;
+      el("generate").disabled = busy || !wasm;
+    }
+
+    el("temp").addEventListener("input", () => {
+      el("tempValue").textContent = Number(el("temp").value).toFixed(2);
+    });
+
+    // Training runs in short chunks so the page stays responsive.
+    function trainInChunks(total, done) {
+      const chunk = 25;
+      let remaining = total;
+      let loss = NaN;
+      const started = performance.now();
+      function step() {
+        const n = Math.min(chunk, remaining);
+        loss = wasm.train(n);
+        remaining -= n;
+        const taken = total - remaining;
+        status(`Training: ${taken} of ${total} steps, loss ${loss.toFixed(3)}`);
+        if (remaining > 0) {
+          setTimeout(step, 0);
+        } else {
+          const seconds = ((performance.now() - started) / 1000).toFixed(1);
+          status(`Trained ${wasm.steps_done()} steps in ${seconds} s. Final loss ${loss.toFixed(3)}.`);
+          done();
+        }
+      }
+      step();
+    }
+
+    el("train").addEventListener("click", () => {
+      const corpus = pass(el("corpus").value);
+      const code = wasm.init(corpus.ptr, corpus.len, 1);
+      wasm.free_buf(corpus.ptr, corpus.len);
+      if (code !== 0) {
+        status(`Could not build a model: ${readOutput()}`);
+        return;
+      }
+      const steps = Math.max(50, Math.min(5000, Number(el("steps").value) || 800));
+      el("output").textContent = "";
+      setBusy(true);
+      status(`Built a model over ${wasm.vocab_size()} characters. Training…`);
+      trainInChunks(steps, () => {
+        setBusy(false);
+        generate();
+      });
+    });
+
+    function generate() {
+      const prompt = pass(el("prompt").value);
+      const count = Math.max(10, Math.min(1000, Number(el("count").value) || 200));
+      const code = wasm.generate(prompt.ptr, prompt.len, count, Number(el("temp").value));
+      wasm.free_buf(prompt.ptr, prompt.len);
+      el("output").textContent = readOutput();
+      if (code !== 0) {
+        status(`Generation stopped: ${el("output").textContent}`);
+      }
+    }
+
+    el("generate").addEventListener("click", () => {
+      if (wasm.steps_done() === 0) {
+        status("Build and train a model first.");
+        return;
+      }
+      generate();
+    });
+
+    // Load the module. If it is not next to this page, say how to build it.
+    WebAssembly.instantiateStreaming(fetch("tpt_llm_wasm.wasm"), {})
+      .catch(() => fetch("tpt_llm_wasm.wasm")
+        .then((r) => r.arrayBuffer())
+        .then((b) => WebAssembly.instantiate(b, {})))
+      .then(({ instance }) => {
+        wasm = instance.exports;
+        setBusy(false);
+        status("Ready. Build and train a model to start.");
+      })
+      .catch(() => {
+        status("The module tpt_llm_wasm.wasm is missing. Run playground/build.sh, then reload this page.");
+      });
+  </script>
+</body>
+</html>

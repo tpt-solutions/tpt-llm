@@ -63,6 +63,20 @@ Override the book list with `IDS="1342 84 ..."` (bash) or `$env:IDS = '1342 84'`
 
 Each config file names the shard as `target/quickstart/sample.tpts`. Pass a shard on the command line, as above, to use another one.
 
+## Config gallery
+
+Each file in `examples/configs/` is listed here with what it did on one machine: an Intel Core i5-13500 with 16 GB of RAM, Windows 11 Home, and an NVIDIA GeForce RTX 3050 (driver 610.88) for the GPU row. The numbers come from the commands shown and were measured once, so the wall time varies from run to run. Losses are deterministic for a given seed and build.
+
+| Config | Device | Train loss | Validation loss | Wall time |
+|---|---|---|---|---|
+| `mlp.toml` | CPU | 6.24 → 1.59 | 16.03 | 15.8 s |
+| `transformer.toml` | CPU | 6.30 → 0.67 | 11.25 | 0.9 s |
+| `mamba.toml` | CPU | 6.24 → 0.54 | 16.32 | 2.6 s |
+| `rwkv.toml` | CPU | 6.27 → 0.03 | 18.98 | 2.9 s |
+| `transformer-gpu.toml` | GPU | 6.69 → 0.03 | 11.29 | 158 s |
+
+The uniform guess is 6.24. Every validation loss in the table is above it. That is expected for this tiny sample corpus, which the models memorise. The configs are pipeline checks. For quality, train on a real corpus with `examples/fetch-gutenberg.sh`. The GPU row needs a build with `--features gpu,cuda` and the upstream fixes described in `crates/tpt-llm-gpu/README.md`. Each config file repeats its own entry at the top.
+
 ## Starter project
 
 ```sh
