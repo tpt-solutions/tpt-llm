@@ -7,6 +7,11 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Pinned by hand to upstream commits (see Cargo.lock and the
+      # "build: bump tpt-gpu pin" commits). Dependabot would move it
+      # to an older commit and drop the CUDA fixes.
+      - dependency-name: "tpt-gpu-primitives"
   - package-ecosystem: github-actions
     directory: /
     schedule:
