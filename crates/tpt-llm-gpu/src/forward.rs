@@ -17,14 +17,14 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use tpt_llm_grad::lm::{tensor_shapes, Arch, LmConfig, TinyLm};
-use tpt_llm_grad::NORM_EPS;
+use tpt_llm_grad::{CONV_K, NORM_EPS};
 
 use crate::cuda::{Buf, CudaError, DevPtr, Device, Operand};
 use crate::kernels::{ELEM_BLOCK, ROW_BLOCK};
 
 /// Tensors per transformer block in the flat parameter vector.
-const BLOCK_TENSORS: usize = 10;
-// Position of each tensor within a block, in `tensor_shapes` order.
+const TR_BLOCK: usize = 10;
+// Position of each transformer tensor within a block, in `tensor_shapes` order.
 const LN1: usize = 0;
 const WQ: usize = 1;
 const WK: usize = 2;
@@ -35,6 +35,28 @@ const W1: usize = 6;
 const B1: usize = 7;
 const W2: usize = 8;
 const B2: usize = 9;
+
+/// Tensors per Mamba block in the flat parameter vector.
+const MB_BLOCK: usize = 20;
+// Position of each Mamba tensor within a block, in `tensor_shapes` order.
+const MB_NORM: usize = 0;
+const MB_XW: usize = 1;
+const MB_XB: usize = 2;
+const MB_ZW: usize = 3;
+const MB_ZB: usize = 4;
+/// The first of the `CONV_K` conv taps, each `1 × D`, oldest tap first.
+const MB_CONV: usize = 5;
+const MB_CONV_B: usize = MB_CONV + CONV_K;
+const MB_DW: usize = MB_CONV_B + 1;
+const MB_DB: usize = MB_DW + 1;
+const MB_BW: usize = MB_DB + 1;
+const MB_BB: usize = MB_BW + 1;
+const MB_CW: usize = MB_BB + 1;
+const MB_CB: usize = MB_CW + 1;
+const MB_ALOG: usize = MB_CB + 1;
+const MB_DSKIP: usize = MB_ALOG + 1;
+const MB_OW: usize = MB_DSKIP + 1;
+const MB_OB: usize = MB_OW + 1;
 
 /// The address of a kernel argument. The kernel reads the value at this address.
 fn arg<T>(value: &mut T) -> *mut c_void {
@@ -55,9 +77,9 @@ macro_rules! launch {
     };
 }
 
-/// Activations of one block, kept for the backward pass.
+/// Activations of one transformer block, kept for the backward pass.
 #[derive(Debug)]
-struct LayerActs {
+struct TransformerActs {
     x_in: Buf,
     h: Buf,
     q: Buf,
@@ -72,6 +94,48 @@ struct LayerActs {
     m1: Buf,
     /// MLP after GELU, `T × H`.
     g: Buf,
+}
+
+/// Activations of one Mamba block, kept for the backward pass. `T` is the context length, `D`
+/// the width and `N` the state size.
+#[derive(Debug)]
+struct MambaActs {
+    x_in: Buf,
+    /// RMSNorm of `x_in`, `T × D`.
+    u: Buf,
+    /// `u · x_w + x_b`, the input branch before the conv, `T × D`.
+    xp: Buf,
+    /// `u · z_w + z_b`, the gate branch before SiLU, `T × D`.
+    z: Buf,
+    /// The causal conv of `xp` before SiLU, `T × D`.
+    conv: Buf,
+    /// `SiLU(conv)`, the scan input, `T × D`.
+    xc: Buf,
+    /// `xc · delta_w + delta_b` before softplus, `T × D`.
+    dpre: Buf,
+    /// Softplus of `dpre`, the step sizes, `T × D`.
+    delta: Buf,
+    /// Input-dependent B, `T × N`.
+    bm: Buf,
+    /// Input-dependent C, `T × N`.
+    cm: Buf,
+    /// A = -exp(a_log), `D × N`.
+    a: Buf,
+    /// Every scan hidden state, `T × D × N`.
+    hs: Buf,
+    /// Scan output plus the skip term `xc · d_skip`, `T × D`.
+    y: Buf,
+    /// `SiLU(z)`, the gate, `T × D`.
+    g: Buf,
+    /// `y · g`, the input of the output projection, `T × D`.
+    gated: Buf,
+}
+
+/// The activations of one block, whichever architecture it is.
+#[derive(Debug)]
+enum LayerActs {
+    Transformer(TransformerActs),
+    Mamba(MambaActs),
 }
 
 /// Everything a forward pass produced that the backward pass needs.
@@ -109,9 +173,9 @@ impl GpuLm {
     /// Uploads `model`. Fails for architectures other than the transformer.
     pub fn new(device: &Rc<Device>, model: &TinyLm) -> Result<Self, CudaError> {
         let config = model.config();
-        if config.arch != Arch::Transformer {
+        if config.arch == Arch::Rwkv {
             return Err(invalid(
-                "the GPU forward pass covers the transformer; mamba and rwkv run on the CPU",
+                "the GPU forward pass covers the transformer and mamba; rwkv runs on the CPU",
             ));
         }
         let mut offset = 0usize;
@@ -167,14 +231,22 @@ impl GpuLm {
         self.grads.at(self.tensors[index].0)
     }
 
-    /// Index of tensor `pos` (see the constants above) in block `layer`.
-    fn block(layer: usize, pos: usize) -> usize {
-        1 + layer * BLOCK_TENSORS + pos
+    /// Index of tensor `pos` (one of the constants above) in block `layer`.
+    fn block(&self, layer: usize, pos: usize) -> usize {
+        1 + layer * self.block_len() + pos
+    }
+
+    /// Tensors per block for this architecture.
+    fn block_len(&self) -> usize {
+        match self.config.arch {
+            Arch::Mamba => MB_BLOCK,
+            _ => TR_BLOCK,
+        }
     }
 
     /// Index of the output head weight. The head bias is the next index.
     fn head(&self) -> usize {
-        1 + self.config.layers * BLOCK_TENSORS
+        1 + self.config.layers * self.block_len()
     }
 
     fn check_ids(&self, ids: &[usize]) -> Result<(), CudaError> {
@@ -381,67 +453,42 @@ impl GpuLm {
     /// `TinyLm::logits(ids)` up to floating-point rounding in the matrix products.
     pub fn logits(&self, ids: &[usize]) -> Result<Vec<f32>, CudaError> {
         self.check_ids(ids)?;
-        let t = ids.len();
-        let d = self.config.dim;
-        let heads = self.config.heads;
-        let hidden = self.config.hidden;
-        let vocab = self.config.vocab;
-        let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
-        let ids_dev = self.device.upload_ids(&ids_i32)?;
+        self.forward_saved(ids)?.logits.read_f32()
+    }
 
-        let mut x = self.embed(&ids_dev, t, d)?;
-        for layer in 0..self.config.layers {
-            let at = |pos: usize| Self::block(layer, pos);
-            let h = self.rms_norm(&x, at(LN1), t, d)?;
-            let q = self.matmul(h.ptr(), at(WQ), t, d, d)?;
-            let k = self.matmul(h.ptr(), at(WK), t, d, d)?;
-            let v = self.matmul(h.ptr(), at(WV), t, d, d)?;
-            let attn = self.alloc(t * d)?;
-            launch!(
-                self.device,
-                "causal_attention",
-                blocks_for(t * heads, ROW_BLOCK),
-                ROW_BLOCK,
-                0,
-                q.ptr(),
-                k.ptr(),
-                v.ptr(),
-                attn.ptr(),
-                t as i32,
-                d as i32,
-                heads as i32
-            )?;
-            let o = self.matmul(attn.ptr(), at(WO), t, d, d)?;
-            let x2 = self.add(&x, &o, t * d)?;
+    /// Element-wise kernel `name` on `n` values: `out = f(x)`.
+    fn unary(&self, name: &'static str, x: DevPtr, out: DevPtr, n: usize) -> Result<(), CudaError> {
+        launch!(
+            self.device,
+            name,
+            blocks_for(n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            x,
+            out,
+            n as i32
+        )
+    }
 
-            let h2 = self.rms_norm(&x2, at(LN2), t, d)?;
-            let m = self.matmul(h2.ptr(), at(W1), t, d, hidden)?;
-            self.bias_add(&m, at(B1), hidden)?;
-            launch!(
-                self.device,
-                "gelu_inplace",
-                blocks_for(t * hidden, ELEM_BLOCK),
-                ELEM_BLOCK,
-                0,
-                m.ptr(),
-                (t * hidden) as i32
-            )?;
-            let m2 = self.matmul(m.ptr(), at(W2), t, hidden, d)?;
-            self.bias_add(&m2, at(B2), d)?;
-            x = self.add(&x2, &m2, t * d)?;
-        }
-        let head = self.head();
-        let logits = self.matmul(x.ptr(), head, t, d, vocab)?;
-        self.bias_add(&logits, head + 1, vocab)?;
-        logits.read_f32()
+    /// `out = a · b`, element-wise, over `n` values.
+    fn mul(&self, a: &Buf, b: &Buf, out: &Buf, n: usize) -> Result<(), CudaError> {
+        launch!(
+            self.device,
+            "mul_into",
+            blocks_for(n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            a.ptr(),
+            b.ptr(),
+            out.ptr(),
+            n as i32
+        )
     }
 
     /// Forward pass that keeps what the backward pass needs.
     fn forward_saved(&self, ids: &[usize]) -> Result<Saved, CudaError> {
         let t = ids.len();
         let d = self.config.dim;
-        let heads = self.config.heads;
-        let hidden = self.config.hidden;
         let vocab = self.config.vocab;
         let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
         let ids_dev = self.device.upload_ids(&ids_i32)?;
@@ -449,46 +496,20 @@ impl GpuLm {
         let mut x = self.embed(&ids_dev, t, d)?;
         let mut layers = Vec::with_capacity(self.config.layers);
         for layer in 0..self.config.layers {
-            let at = |pos: usize| Self::block(layer, pos);
-            let x_in = x;
-            let h = self.rms_norm(&x_in, at(LN1), t, d)?;
-            let q = self.matmul(h.ptr(), at(WQ), t, d, d)?;
-            let k = self.matmul(h.ptr(), at(WK), t, d, d)?;
-            let v = self.matmul(h.ptr(), at(WV), t, d, d)?;
-            let (probs, attn) = self.attention_saved(&q, &k, &v, t, d, heads)?;
-            let o = self.matmul(attn.ptr(), at(WO), t, d, d)?;
-            let x2 = self.add(&x_in, &o, t * d)?;
-
-            let h2 = self.rms_norm(&x2, at(LN2), t, d)?;
-            let m1 = self.matmul(h2.ptr(), at(W1), t, d, hidden)?;
-            self.bias_add(&m1, at(B1), hidden)?;
-            let g = self.alloc(t * hidden)?;
-            launch!(
-                self.device,
-                "gelu_out",
-                blocks_for(t * hidden, ELEM_BLOCK),
-                ELEM_BLOCK,
-                0,
-                m1.ptr(),
-                g.ptr(),
-                (t * hidden) as i32
-            )?;
-            let m2 = self.matmul(g.ptr(), at(W2), t, hidden, d)?;
-            self.bias_add(&m2, at(B2), d)?;
-            x = self.add(&x2, &m2, t * d)?;
-            layers.push(LayerActs {
-                x_in,
-                h,
-                q,
-                k,
-                v,
-                probs,
-                attn,
-                x2,
-                h2,
-                m1,
-                g,
-            });
+            let acts = match self.config.arch {
+                Arch::Transformer => {
+                    let (next, acts) = self.transformer_forward(layer, x, t)?;
+                    x = next;
+                    LayerActs::Transformer(acts)
+                }
+                Arch::Mamba => {
+                    let (next, acts) = self.mamba_forward(layer, x, t)?;
+                    x = next;
+                    LayerActs::Mamba(acts)
+                }
+                Arch::Rwkv => return Err(invalid("rwkv is not lowered to the GPU")),
+            };
+            layers.push(acts);
         }
         let head = self.head();
         let logits = self.matmul(x.ptr(), head, t, d, vocab)?;
@@ -501,14 +522,167 @@ impl GpuLm {
         })
     }
 
+    /// One transformer block: `x + Attn(Norm(x))`, then `+ MLP(Norm(·))`.
+    fn transformer_forward(
+        &self,
+        layer: usize,
+        x_in: Buf,
+        t: usize,
+    ) -> Result<(Buf, TransformerActs), CudaError> {
+        let d = self.config.dim;
+        let heads = self.config.heads;
+        let hidden = self.config.hidden;
+        let at = |pos: usize| self.block(layer, pos);
+        let h = self.rms_norm(&x_in, at(LN1), t, d)?;
+        let q = self.matmul(h.ptr(), at(WQ), t, d, d)?;
+        let k = self.matmul(h.ptr(), at(WK), t, d, d)?;
+        let v = self.matmul(h.ptr(), at(WV), t, d, d)?;
+        let (probs, attn) = self.attention_saved(&q, &k, &v, t, d, heads)?;
+        let o = self.matmul(attn.ptr(), at(WO), t, d, d)?;
+        let x2 = self.add(&x_in, &o, t * d)?;
+
+        let h2 = self.rms_norm(&x2, at(LN2), t, d)?;
+        let m1 = self.matmul(h2.ptr(), at(W1), t, d, hidden)?;
+        self.bias_add(&m1, at(B1), hidden)?;
+        let g = self.alloc(t * hidden)?;
+        self.unary("gelu_out", m1.ptr(), g.ptr(), t * hidden)?;
+        let m2 = self.matmul(g.ptr(), at(W2), t, hidden, d)?;
+        self.bias_add(&m2, at(B2), d)?;
+        let x_out = self.add(&x2, &m2, t * d)?;
+        Ok((
+            x_out,
+            TransformerActs {
+                x_in,
+                h,
+                q,
+                k,
+                v,
+                probs,
+                attn,
+                x2,
+                h2,
+                m1,
+                g,
+            },
+        ))
+    }
+
+    /// One Mamba block: `x + out(SSM(conv(x·W_x)) · SiLU(x·W_z) + D·x)`, with `x` normalised
+    /// first. Mirrors `tpt_llm_grad::mamba_block`.
+    fn mamba_forward(
+        &self,
+        layer: usize,
+        x_in: Buf,
+        t: usize,
+    ) -> Result<(Buf, MambaActs), CudaError> {
+        let d = self.config.dim;
+        let n = self.config.state;
+        let at = |pos: usize| self.block(layer, pos);
+        let u = self.rms_norm(&x_in, at(MB_NORM), t, d)?;
+        let xp = self.matmul(u.ptr(), at(MB_XW), t, d, d)?;
+        self.bias_add(&xp, at(MB_XB), d)?;
+        let z = self.matmul(u.ptr(), at(MB_ZW), t, d, d)?;
+        self.bias_add(&z, at(MB_ZB), d)?;
+
+        let conv = self.alloc(t * d)?;
+        launch!(
+            self.device,
+            "conv1d_fwd",
+            blocks_for(t * d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            xp.ptr(),
+            self.tensor(at(MB_CONV)),
+            self.tensor(at(MB_CONV_B)),
+            conv.ptr(),
+            t as i32,
+            d as i32,
+            CONV_K as i32
+        )?;
+        let xc = self.alloc(t * d)?;
+        self.unary("silu_out", conv.ptr(), xc.ptr(), t * d)?;
+
+        // Input-dependent step sizes and the B and C projections.
+        let dpre = self.matmul(xc.ptr(), at(MB_DW), t, d, d)?;
+        self.bias_add(&dpre, at(MB_DB), d)?;
+        let delta = self.alloc(t * d)?;
+        self.unary("softplus_out", dpre.ptr(), delta.ptr(), t * d)?;
+        let bm = self.matmul(xc.ptr(), at(MB_BW), t, d, n)?;
+        self.bias_add(&bm, at(MB_BB), n)?;
+        let cm = self.matmul(xc.ptr(), at(MB_CW), t, d, n)?;
+        self.bias_add(&cm, at(MB_CB), n)?;
+
+        let a = self.alloc(d * n)?;
+        self.unary("neg_exp", self.tensor(at(MB_ALOG)), a.ptr(), d * n)?;
+        let hs = self.alloc(t * d * n)?;
+        let y_scan = self.alloc(t * d)?;
+        launch!(
+            self.device,
+            "scan_fwd",
+            blocks_for(d, ROW_BLOCK),
+            ROW_BLOCK,
+            0,
+            xc.ptr(),
+            delta.ptr(),
+            a.ptr(),
+            bm.ptr(),
+            cm.ptr(),
+            y_scan.ptr(),
+            hs.ptr(),
+            t as i32,
+            d as i32,
+            n as i32
+        )?;
+        let skip = self.alloc(t * d)?;
+        launch!(
+            self.device,
+            "mul_row",
+            blocks_for(t * d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            xc.ptr(),
+            self.tensor(at(MB_DSKIP)),
+            skip.ptr(),
+            d as i32,
+            (t * d) as i32
+        )?;
+        let y = self.add(&y_scan, &skip, t * d)?;
+
+        let g = self.alloc(t * d)?;
+        self.unary("silu_out", z.ptr(), g.ptr(), t * d)?;
+        let gated = self.alloc(t * d)?;
+        self.mul(&y, &g, &gated, t * d)?;
+        let o = self.matmul(gated.ptr(), at(MB_OW), t, d, d)?;
+        self.bias_add(&o, at(MB_OB), d)?;
+        let x_out = self.add(&x_in, &o, t * d)?;
+        Ok((
+            x_out,
+            MambaActs {
+                x_in,
+                u,
+                xp,
+                z,
+                conv,
+                xc,
+                dpre,
+                delta,
+                bm,
+                cm,
+                a,
+                hs,
+                y,
+                g,
+                gated,
+            },
+        ))
+    }
+
     /// Backward pass: accumulates `scale` times the gradient of the mean cross-entropy into the
     /// gradient buffer, and returns that mean loss (unscaled).
     fn backward(&self, saved: &Saved, targets: &[usize], scale: f32) -> Result<f32, CudaError> {
         let t = targets.len();
         let d = self.config.dim;
-        let hidden = self.config.hidden;
         let vocab = self.config.vocab;
-        let heads = self.config.heads;
         let targets_i32: Vec<i32> = targets.iter().map(|&i| i as i32).collect();
         let tgt = self.device.upload_ids(&targets_i32)?;
 
@@ -552,143 +726,10 @@ impl GpuLm {
         )?;
 
         for layer in (0..self.config.layers).rev() {
-            let at = |pos: usize| Self::block(layer, pos);
-            let acts = &saved.layers[layer];
-
-            // MLP branch: x_out = x2 + m2, m2 = GELU(h2·W1 + b1)·W2 + b2.
-            self.bias_grad(&dout, at(B2), t, d)?;
-            self.device.gemm_ex(
-                Operand::trans(acts.g.ptr()),
-                Operand::plain(dout.ptr()),
-                self.grad_at(at(W2)),
-                (hidden, t, d),
-                1.0,
-            )?;
-            let dg = self.alloc(t * hidden)?;
-            self.device.gemm_ex(
-                Operand::plain(dout.ptr()),
-                Operand::trans(self.tensor(at(W2))),
-                dg.ptr(),
-                (t, d, hidden),
-                0.0,
-            )?;
-            launch!(
-                self.device,
-                "gelu_bwd",
-                blocks_for(t * hidden, ELEM_BLOCK),
-                ELEM_BLOCK,
-                0,
-                acts.m1.ptr(),
-                dg.ptr(),
-                (t * hidden) as i32
-            )?;
-            self.bias_grad(&dg, at(B1), t, hidden)?;
-            self.device.gemm_ex(
-                Operand::trans(acts.h2.ptr()),
-                Operand::plain(dg.ptr()),
-                self.grad_at(at(W1)),
-                (d, t, hidden),
-                1.0,
-            )?;
-            let dh2 = self.alloc(t * d)?;
-            self.device.gemm_ex(
-                Operand::plain(dg.ptr()),
-                Operand::trans(self.tensor(at(W1))),
-                dh2.ptr(),
-                (t, hidden, d),
-                0.0,
-            )?;
-            let dx2_norm = self.rms_norm_bwd(&acts.x2, at(LN2), &dh2, at(LN2), t, d)?;
-            let dx2 = self.add(&dout, &dx2_norm, t * d)?;
-
-            // Attention branch: x2 = x_in + attn·Wo.
-            self.device.gemm_ex(
-                Operand::trans(acts.attn.ptr()),
-                Operand::plain(dx2.ptr()),
-                self.grad_at(at(WO)),
-                (d, t, d),
-                1.0,
-            )?;
-            let dattn = self.alloc(t * d)?;
-            self.device.gemm_ex(
-                Operand::plain(dx2.ptr()),
-                Operand::trans(self.tensor(at(WO))),
-                dattn.ptr(),
-                (t, d, d),
-                0.0,
-            )?;
-            let ds = self.alloc(heads * t * t)?;
-            launch!(
-                self.device,
-                "attn_dp_ds",
-                blocks_for(t * heads, ROW_BLOCK),
-                ROW_BLOCK,
-                0,
-                acts.probs.ptr(),
-                dattn.ptr(),
-                acts.v.ptr(),
-                ds.ptr(),
-                t as i32,
-                d as i32,
-                heads as i32
-            )?;
-            let dq = self.alloc(t * d)?;
-            let dk = self.alloc(t * d)?;
-            let dv = self.alloc(t * d)?;
-            launch!(
-                self.device,
-                "attn_dq",
-                blocks_for(t * heads, ROW_BLOCK),
-                ROW_BLOCK,
-                0,
-                ds.ptr(),
-                acts.k.ptr(),
-                dq.ptr(),
-                t as i32,
-                d as i32,
-                heads as i32
-            )?;
-            launch!(
-                self.device,
-                "attn_dkdv",
-                blocks_for(t * heads, ROW_BLOCK),
-                ROW_BLOCK,
-                0,
-                acts.probs.ptr(),
-                ds.ptr(),
-                acts.q.ptr(),
-                dattn.ptr(),
-                dk.ptr(),
-                dv.ptr(),
-                t as i32,
-                d as i32,
-                heads as i32
-            )?;
-
-            // Projections q, k, v = h·W: each weight gradient is hᵀ·dproj. The input gradient
-            // sums dproj·Wᵀ over the three, the first writing and the others accumulating.
-            let projections = [(WQ, &dq), (WK, &dk), (WV, &dv)];
-            for (pos, dproj) in projections {
-                self.device.gemm_ex(
-                    Operand::trans(acts.h.ptr()),
-                    Operand::plain(dproj.ptr()),
-                    self.grad_at(at(pos)),
-                    (d, t, d),
-                    1.0,
-                )?;
-            }
-            let dh = self.alloc(t * d)?;
-            for (n, (pos, dproj)) in projections.into_iter().enumerate() {
-                self.device.gemm_ex(
-                    Operand::plain(dproj.ptr()),
-                    Operand::trans(self.tensor(at(pos))),
-                    dh.ptr(),
-                    (t, d, d),
-                    if n == 0 { 0.0 } else { 1.0 },
-                )?;
-            }
-            let dxn = self.rms_norm_bwd(&acts.x_in, at(LN1), &dh, at(LN1), t, d)?;
-            dout = self.add(&dx2, &dxn, t * d)?;
+            dout = match &saved.layers[layer] {
+                LayerActs::Transformer(acts) => self.transformer_backward(layer, acts, &dout, t)?,
+                LayerActs::Mamba(acts) => self.mamba_backward(layer, acts, &dout, t)?,
+            };
         }
 
         launch!(
@@ -704,6 +745,435 @@ impl GpuLm {
             t as i32
         )?;
         Ok(loss)
+    }
+
+    /// Backward of one transformer block: the gradient with respect to its input, given the
+    /// gradient with respect to its output.
+    fn transformer_backward(
+        &self,
+        layer: usize,
+        acts: &TransformerActs,
+        dout: &Buf,
+        t: usize,
+    ) -> Result<Buf, CudaError> {
+        let d = self.config.dim;
+        let heads = self.config.heads;
+        let hidden = self.config.hidden;
+        let at = |pos: usize| self.block(layer, pos);
+
+        // MLP branch: x_out = x2 + m2, m2 = GELU(h2·W1 + b1)·W2 + b2.
+        self.bias_grad(dout, at(B2), t, d)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.g.ptr()),
+            Operand::plain(dout.ptr()),
+            self.grad_at(at(W2)),
+            (hidden, t, d),
+            1.0,
+        )?;
+        let dg = self.alloc(t * hidden)?;
+        self.device.gemm_ex(
+            Operand::plain(dout.ptr()),
+            Operand::trans(self.tensor(at(W2))),
+            dg.ptr(),
+            (t, d, hidden),
+            0.0,
+        )?;
+        launch!(
+            self.device,
+            "gelu_bwd",
+            blocks_for(t * hidden, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            acts.m1.ptr(),
+            dg.ptr(),
+            (t * hidden) as i32
+        )?;
+        self.bias_grad(&dg, at(B1), t, hidden)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.h2.ptr()),
+            Operand::plain(dg.ptr()),
+            self.grad_at(at(W1)),
+            (d, t, hidden),
+            1.0,
+        )?;
+        let dh2 = self.alloc(t * d)?;
+        self.device.gemm_ex(
+            Operand::plain(dg.ptr()),
+            Operand::trans(self.tensor(at(W1))),
+            dh2.ptr(),
+            (t, hidden, d),
+            0.0,
+        )?;
+        let dx2_norm = self.rms_norm_bwd(&acts.x2, at(LN2), &dh2, at(LN2), t, d)?;
+        let dx2 = self.add(dout, &dx2_norm, t * d)?;
+
+        // Attention branch: x2 = x_in + attn·Wo.
+        self.device.gemm_ex(
+            Operand::trans(acts.attn.ptr()),
+            Operand::plain(dx2.ptr()),
+            self.grad_at(at(WO)),
+            (d, t, d),
+            1.0,
+        )?;
+        let dattn = self.alloc(t * d)?;
+        self.device.gemm_ex(
+            Operand::plain(dx2.ptr()),
+            Operand::trans(self.tensor(at(WO))),
+            dattn.ptr(),
+            (t, d, d),
+            0.0,
+        )?;
+        let ds = self.alloc(heads * t * t)?;
+        launch!(
+            self.device,
+            "attn_dp_ds",
+            blocks_for(t * heads, ROW_BLOCK),
+            ROW_BLOCK,
+            0,
+            acts.probs.ptr(),
+            dattn.ptr(),
+            acts.v.ptr(),
+            ds.ptr(),
+            t as i32,
+            d as i32,
+            heads as i32
+        )?;
+        let dq = self.alloc(t * d)?;
+        let dk = self.alloc(t * d)?;
+        let dv = self.alloc(t * d)?;
+        launch!(
+            self.device,
+            "attn_dq",
+            blocks_for(t * heads, ROW_BLOCK),
+            ROW_BLOCK,
+            0,
+            ds.ptr(),
+            acts.k.ptr(),
+            dq.ptr(),
+            t as i32,
+            d as i32,
+            heads as i32
+        )?;
+        launch!(
+            self.device,
+            "attn_dkdv",
+            blocks_for(t * heads, ROW_BLOCK),
+            ROW_BLOCK,
+            0,
+            acts.probs.ptr(),
+            ds.ptr(),
+            acts.q.ptr(),
+            dattn.ptr(),
+            dk.ptr(),
+            dv.ptr(),
+            t as i32,
+            d as i32,
+            heads as i32
+        )?;
+
+        // Projections q, k, v = h·W: each weight gradient is hᵀ·dproj. The input gradient
+        // sums dproj·Wᵀ over the three, the first writing and the others accumulating.
+        let projections = [(WQ, &dq), (WK, &dk), (WV, &dv)];
+        for (pos, dproj) in projections {
+            self.device.gemm_ex(
+                Operand::trans(acts.h.ptr()),
+                Operand::plain(dproj.ptr()),
+                self.grad_at(at(pos)),
+                (d, t, d),
+                1.0,
+            )?;
+        }
+        let dh = self.alloc(t * d)?;
+        for (n, (pos, dproj)) in projections.into_iter().enumerate() {
+            self.device.gemm_ex(
+                Operand::plain(dproj.ptr()),
+                Operand::trans(self.tensor(at(pos))),
+                dh.ptr(),
+                (t, d, d),
+                if n == 0 { 0.0 } else { 1.0 },
+            )?;
+        }
+        let dxn = self.rms_norm_bwd(&acts.x_in, at(LN1), &dh, at(LN1), t, d)?;
+        self.add(&dx2, &dxn, t * d)
+    }
+
+    /// Backward of one Mamba block: the gradient with respect to its input, given the gradient
+    /// with respect to its output. The selective scan runs BPTT on the device, one thread per
+    /// channel; its B and C gradients are summed over channels afterwards.
+    fn mamba_backward(
+        &self,
+        layer: usize,
+        acts: &MambaActs,
+        dout: &Buf,
+        t: usize,
+    ) -> Result<Buf, CudaError> {
+        let d = self.config.dim;
+        let n = self.config.state;
+        let nd = t * d;
+        let at = |pos: usize| self.block(layer, pos);
+
+        // Output projection and gate: x_out = x_in + gated·W_o + b_o, gated = y · SiLU(z).
+        self.bias_grad(dout, at(MB_OB), t, d)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.gated.ptr()),
+            Operand::plain(dout.ptr()),
+            self.grad_at(at(MB_OW)),
+            (d, t, d),
+            1.0,
+        )?;
+        let dgated = self.alloc(nd)?;
+        self.device.gemm_ex(
+            Operand::plain(dout.ptr()),
+            Operand::trans(self.tensor(at(MB_OW))),
+            dgated.ptr(),
+            (t, d, d),
+            0.0,
+        )?;
+        let dy = self.alloc(nd)?;
+        self.mul(&dgated, &acts.g, &dy, nd)?;
+        let dg = self.alloc(nd)?;
+        self.mul(&dgated, &acts.y, &dg, nd)?;
+        let dz = self.alloc(nd)?;
+        self.unary_bwd("silu_bwd", acts.z.ptr(), dg.ptr(), dz.ptr(), nd)?;
+
+        // Skip path: y = y_scan + xc · d_skip.
+        let dxc_skip = self.alloc(nd)?;
+        launch!(
+            self.device,
+            "mul_row",
+            blocks_for(nd, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dy.ptr(),
+            self.tensor(at(MB_DSKIP)),
+            dxc_skip.ptr(),
+            d as i32,
+            nd as i32
+        )?;
+        let dy_xc = self.alloc(nd)?;
+        self.mul(&dy, &acts.xc, &dy_xc, nd)?;
+        self.bias_grad(&dy_xc, at(MB_DSKIP), t, d)?;
+
+        // Selective scan, backward. dA and the carry start at zero; each channel writes its own
+        // slab of the B and C gradients.
+        let du_scan = self.alloc(nd)?;
+        let ddelta = self.alloc(nd)?;
+        let da = self.device.zeros(d * n)?;
+        let carry = self.device.zeros(d * n)?;
+        let db_part = self.alloc(d * t * n)?;
+        let dc_part = self.alloc(d * t * n)?;
+        launch!(
+            self.device,
+            "scan_bwd",
+            blocks_for(d, ROW_BLOCK),
+            ROW_BLOCK,
+            0,
+            acts.xc.ptr(),
+            acts.delta.ptr(),
+            acts.a.ptr(),
+            acts.bm.ptr(),
+            acts.cm.ptr(),
+            acts.hs.ptr(),
+            dy.ptr(),
+            du_scan.ptr(),
+            ddelta.ptr(),
+            da.ptr(),
+            db_part.ptr(),
+            dc_part.ptr(),
+            carry.ptr(),
+            t as i32,
+            d as i32,
+            n as i32
+        )?;
+        let db = self.alloc(t * n)?;
+        let dc = self.alloc(t * n)?;
+        launch!(
+            self.device,
+            "reduce_over_d",
+            blocks_for(t * n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            db_part.ptr(),
+            db.ptr(),
+            t as i32,
+            d as i32,
+            n as i32
+        )?;
+        launch!(
+            self.device,
+            "reduce_over_d",
+            blocks_for(t * n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dc_part.ptr(),
+            dc.ptr(),
+            t as i32,
+            d as i32,
+            n as i32
+        )?;
+        // A = -exp(a_log), so d(a_log) = dA · A.
+        launch!(
+            self.device,
+            "neg_exp_bwd_acc",
+            blocks_for(d * n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            da.ptr(),
+            acts.a.ptr(),
+            self.grad_at(at(MB_ALOG)),
+            (d * n) as i32
+        )?;
+
+        // delta = softplus(dpre).
+        let ddpre = self.alloc(nd)?;
+        self.unary_bwd(
+            "softplus_bwd",
+            acts.dpre.ptr(),
+            ddelta.ptr(),
+            ddpre.ptr(),
+            nd,
+        )?;
+
+        // The projections of xc: dpre, B and C.
+        self.device.gemm_ex(
+            Operand::trans(acts.xc.ptr()),
+            Operand::plain(ddpre.ptr()),
+            self.grad_at(at(MB_DW)),
+            (d, t, d),
+            1.0,
+        )?;
+        self.bias_grad(&ddpre, at(MB_DB), t, d)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.xc.ptr()),
+            Operand::plain(db.ptr()),
+            self.grad_at(at(MB_BW)),
+            (d, t, n),
+            1.0,
+        )?;
+        self.bias_grad(&db, at(MB_BB), t, n)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.xc.ptr()),
+            Operand::plain(dc.ptr()),
+            self.grad_at(at(MB_CW)),
+            (d, t, n),
+            1.0,
+        )?;
+        self.bias_grad(&dc, at(MB_CB), t, n)?;
+
+        // Gradient with respect to xc: the scan input, the skip, and the three projections.
+        let dxc = self.add(&du_scan, &dxc_skip, nd)?;
+        self.device.gemm_ex(
+            Operand::plain(ddpre.ptr()),
+            Operand::trans(self.tensor(at(MB_DW))),
+            dxc.ptr(),
+            (t, d, d),
+            1.0,
+        )?;
+        self.device.gemm_ex(
+            Operand::plain(db.ptr()),
+            Operand::trans(self.tensor(at(MB_BW))),
+            dxc.ptr(),
+            (t, n, d),
+            1.0,
+        )?;
+        self.device.gemm_ex(
+            Operand::plain(dc.ptr()),
+            Operand::trans(self.tensor(at(MB_CW))),
+            dxc.ptr(),
+            (t, n, d),
+            1.0,
+        )?;
+
+        // xc = SiLU(conv), and conv is the causal depthwise conv of xp.
+        let dconv = self.alloc(nd)?;
+        self.unary_bwd("silu_bwd", acts.conv.ptr(), dxc.ptr(), dconv.ptr(), nd)?;
+        self.bias_grad(&dconv, at(MB_CONV_B), t, d)?;
+        launch!(
+            self.device,
+            "conv1d_bwd_w",
+            blocks_for(CONV_K * d, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dconv.ptr(),
+            acts.xp.ptr(),
+            self.grad_at(at(MB_CONV)),
+            t as i32,
+            d as i32,
+            CONV_K as i32
+        )?;
+        let dxp = self.alloc(nd)?;
+        launch!(
+            self.device,
+            "conv1d_bwd_x",
+            blocks_for(nd, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            dconv.ptr(),
+            self.tensor(at(MB_CONV)),
+            dxp.ptr(),
+            t as i32,
+            d as i32,
+            CONV_K as i32
+        )?;
+
+        // xp = u·x_w + x_b and z = u·z_w + z_b.
+        self.bias_grad(&dxp, at(MB_XB), t, d)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.u.ptr()),
+            Operand::plain(dxp.ptr()),
+            self.grad_at(at(MB_XW)),
+            (d, t, d),
+            1.0,
+        )?;
+        self.bias_grad(&dz, at(MB_ZB), t, d)?;
+        self.device.gemm_ex(
+            Operand::trans(acts.u.ptr()),
+            Operand::plain(dz.ptr()),
+            self.grad_at(at(MB_ZW)),
+            (d, t, d),
+            1.0,
+        )?;
+        let du = self.alloc(nd)?;
+        self.device.gemm_ex(
+            Operand::plain(dxp.ptr()),
+            Operand::trans(self.tensor(at(MB_XW))),
+            du.ptr(),
+            (t, d, d),
+            0.0,
+        )?;
+        self.device.gemm_ex(
+            Operand::plain(dz.ptr()),
+            Operand::trans(self.tensor(at(MB_ZW))),
+            du.ptr(),
+            (t, d, d),
+            1.0,
+        )?;
+
+        // u = RMSNorm(x_in), and x_out = x_in + the branch.
+        let dxn = self.rms_norm_bwd(&acts.x_in, at(MB_NORM), &du, at(MB_NORM), t, d)?;
+        self.add(dout, &dxn, nd)
+    }
+
+    /// Element-wise backward kernel `name`: `dx = f'(pre) · dy` over `n` values.
+    fn unary_bwd(
+        &self,
+        name: &'static str,
+        pre: DevPtr,
+        dy: DevPtr,
+        dx: DevPtr,
+        n: usize,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.device,
+            name,
+            blocks_for(n, ELEM_BLOCK),
+            ELEM_BLOCK,
+            0,
+            pre,
+            dy,
+            dx,
+            n as i32
+        )
     }
 
     /// Mean cross-entropy of `ids` against `targets`, without touching the gradients. For
@@ -961,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn mamba_is_not_lowered_yet() {
+    fn rwkv_is_not_lowered_yet() {
         let Some(dev) = device_or_skip() else { return };
         let model = TinyLm::new(
             LmConfig {
@@ -971,7 +1441,7 @@ mod tests {
                 hidden: 8,
                 state: 2,
                 layers: 1,
-                arch: Arch::Mamba,
+                arch: Arch::Rwkv,
             },
             1,
         );
@@ -981,16 +1451,59 @@ mod tests {
         ));
     }
 
-    /// Gradients against the CPU tape, for one sequence, at a given shape.
-    fn check_grads(vocab: usize, dim: usize, hidden: usize, heads: usize, layers: usize, t: usize) {
+    fn mamba(vocab: usize, dim: usize, state: usize, layers: usize) -> TinyLm {
+        TinyLm::new(
+            LmConfig {
+                vocab,
+                dim,
+                heads: 1,
+                hidden: dim,
+                state,
+                layers,
+                arch: Arch::Mamba,
+            },
+            11,
+        )
+    }
+
+    #[test]
+    fn mamba_logits_match_the_cpu_model() {
         let Some(dev) = device_or_skip() else { return };
-        let model = transformer(vocab, dim, hidden, heads, layers);
+        let model = mamba(30, 16, 4, 2);
+        let ids: Vec<usize> = (0..20).map(|i| (i * 7 + 1) % 30).collect();
+        let want = model.logits(&ids);
+        let got = GpuLm::new(&dev, &model).unwrap().logits(&ids).unwrap();
+        let (diff, scale) = max_diff(&got, &want);
+        assert!(
+            scale > 1e-2,
+            "logits too small to be a meaningful check (scale {scale})"
+        );
+        assert!(
+            diff <= 1e-3 * scale.max(1.0),
+            "mamba logits differ by {diff} at scale {scale}"
+        );
+    }
+
+    #[test]
+    fn mamba_gradients_match_the_cpu() {
+        check_model_grads(&mamba(30, 16, 4, 2), 12);
+    }
+
+    /// Gradients against the CPU tape, for one sequence, at a given transformer shape.
+    fn check_grads(vocab: usize, dim: usize, hidden: usize, heads: usize, layers: usize, t: usize) {
+        check_model_grads(&transformer(vocab, dim, hidden, heads, layers), t);
+    }
+
+    /// Gradients against the CPU tape for one sequence of `t` tokens, per parameter tensor.
+    fn check_model_grads(model: &TinyLm, t: usize) {
+        let Some(dev) = device_or_skip() else { return };
+        let vocab = model.config().vocab;
         let ids: Vec<usize> = (0..t).map(|i| (i * 13 + 1) % vocab).collect();
         let targets: Vec<usize> = (0..t).map(|i| (i * 7 + 4) % vocab).collect();
         let mut want = vec![0.0f32; model.num_params()];
         let want_loss = model.loss_and_grad(&ids, &targets, &mut want);
 
-        let gpu = GpuLm::new(&dev, &model).unwrap();
+        let gpu = GpuLm::new(&dev, model).unwrap();
         let loss = gpu.loss_and_grad(&ids, &targets, 1.0).unwrap();
         let got = gpu.grads().unwrap();
 

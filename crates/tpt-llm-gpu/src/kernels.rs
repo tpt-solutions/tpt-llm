@@ -26,6 +26,20 @@ pub const KERNEL_NAMES: &[&str] = &[
     "attn_dp_ds",
     "attn_dq",
     "attn_dkdv",
+    "conv1d_fwd",
+    "conv1d_bwd_x",
+    "conv1d_bwd_w",
+    "silu_out",
+    "silu_bwd",
+    "softplus_out",
+    "softplus_bwd",
+    "neg_exp",
+    "neg_exp_bwd_acc",
+    "mul_into",
+    "mul_row",
+    "scan_fwd",
+    "scan_bwd",
+    "reduce_over_d",
 ];
 
 /// Threads per block for the row kernels. Must be a power of two (rms_norm reduces by halving).
@@ -424,5 +438,211 @@ extern "C" __global__ void attn_dkdv(const float* probs, const float* ds, const 
         dk[j * dim + off + c] = scale * ak;
         dv[j * dim + off + c] = av;
     }
+}
+// Causal depthwise conv over time. Tap kk (of k) looks back lag = k - 1 - kk steps; taps are
+// consecutive k×d blocks in w. out[t, c] = sum_kk w[kk, c] * xp[t - lag, c] + bias[c], with terms
+// before the start of the sequence taken as zero. One thread per element.
+extern "C" __global__ void conv1d_fwd(const float* xp, const float* w, const float* bias, float* out,
+                                      int t, int d, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t * d) {
+        return;
+    }
+    int tt = i / d;
+    int c = i % d;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; kk++) {
+        int lag = k - 1 - kk;
+        if (tt >= lag) {
+            acc += w[kk * d + c] * xp[(tt - lag) * d + c];
+        }
+    }
+    out[i] = acc + bias[c];
+}
+
+// Gradient of the conv with respect to its input: dxp[s, c] = sum_kk w[kk, c] * dout[s + lag, c].
+extern "C" __global__ void conv1d_bwd_x(const float* dout, const float* w, float* dxp, int t, int d,
+                                       int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t * d) {
+        return;
+    }
+    int s = i / d;
+    int c = i % d;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; kk++) {
+        int src = s + (k - 1 - kk);
+        if (src < t) {
+            acc += w[kk * d + c] * dout[src * d + c];
+        }
+    }
+    dxp[i] = acc;
+}
+
+// Gradient of the conv taps, accumulated: dw[kk, c] += sum_t dout[t, c] * xp[t - lag, c].
+// One thread per tap element.
+extern "C" __global__ void conv1d_bwd_w(const float* dout, const float* xp, float* dw, int t, int d,
+                                       int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k * d) {
+        return;
+    }
+    int kk = i / d;
+    int c = i % d;
+    int lag = k - 1 - kk;
+    float acc = 0.0f;
+    for (int tt = lag; tt < t; tt++) {
+        acc += dout[tt * d + c] * xp[(tt - lag) * d + c];
+    }
+    dw[i] += acc;
+}
+
+// SiLU, x * sigmoid(x), out-of-place.
+extern "C" __global__ void silu_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = in[i];
+        out[i] = x / (1.0f + expf(-x));
+    }
+}
+
+// dx = dy * silu'(pre).
+extern "C" __global__ void silu_bwd(const float* pre, const float* dy, float* dx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = pre[i];
+        float s = 1.0f / (1.0f + expf(-x));
+        dx[i] = dy[i] * (s + x * s * (1.0f - s));
+    }
+}
+
+// Softplus, ln(1 + e^x), with the same large-x cut-off as tpt_llm_grad.
+extern "C" __global__ void softplus_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = in[i];
+        out[i] = x > 20.0f ? x : log1pf(expf(x));
+    }
+}
+
+// dx = dy * sigmoid(pre), the softplus derivative.
+extern "C" __global__ void softplus_bwd(const float* pre, const float* dy, float* dx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dx[i] = dy[i] / (1.0f + expf(-pre[i]));
+    }
+}
+
+// out = -exp(in): the Mamba state matrix A = -exp(log(-A)).
+extern "C" __global__ void neg_exp(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = -expf(in[i]);
+    }
+}
+
+// grad += dA * A, the chain rule through A = -exp(a_log). Accumulates.
+extern "C" __global__ void neg_exp_bwd_acc(const float* dA, const float* A, float* grad, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        grad[i] += dA[i] * A[i];
+    }
+}
+
+// out = a * b, element-wise.
+extern "C" __global__ void mul_into(const float* a, const float* b, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = a[i] * b[i];
+    }
+}
+
+// out[i, c] = x[i, c] * w[c] for a row-major matrix with `cols` columns and n elements.
+extern "C" __global__ void mul_row(const float* x, const float* w, float* out, int cols, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = x[i] * w[i % cols];
+    }
+}
+
+// Selective scan forward, one thread per channel dd. For each step t and state nn:
+//   h[t] = exp(delta[t, dd] * A[dd, nn]) * h[t-1] + delta[t, dd] * B[t, nn] * u[t, dd]
+//   y[t, dd] = sum_nn C[t, nn] * h[t]
+// hs holds every h[t] (t, d, n) for the backward pass.
+extern "C" __global__ void scan_fwd(const float* u, const float* delta, const float* A,
+                                    const float* B, const float* C, float* y, float* hs, int t,
+                                    int d, int n) {
+    int dd = blockIdx.x * blockDim.x + threadIdx.x;
+    if (dd >= d) {
+        return;
+    }
+    for (int tt = 0; tt < t; tt++) {
+        float dl = delta[tt * d + dd];
+        float ut = u[tt * d + dd];
+        float acc = 0.0f;
+        for (int nn = 0; nn < n; nn++) {
+            float prev = tt > 0 ? hs[((size_t)(tt - 1) * d + dd) * n + nn] : 0.0f;
+            float decay = expf(dl * A[dd * n + nn]);
+            float h = decay * prev + dl * B[tt * n + nn] * ut;
+            hs[((size_t)tt * d + dd) * n + nn] = h;
+            acc += C[tt * n + nn] * h;
+        }
+        y[tt * d + dd] = acc;
+    }
+}
+
+// Selective scan backward (backpropagation through time), one thread per channel dd. Writes
+// du[t, dd] and ddelta[t, dd] directly. dA[dd, nn] accumulates (zero it first). The B and C
+// gradients are per channel: dBpart and dCpart are (d, t, n) slabs, summed by reduce_over_d.
+// carry is a zeroed (d, n) scratch buffer.
+extern "C" __global__ void scan_bwd(const float* u, const float* delta, const float* A,
+                                    const float* B, const float* C, const float* hs,
+                                    const float* dy, float* du, float* ddelta, float* dA,
+                                    float* dBpart, float* dCpart, float* carry, int t, int d,
+                                    int n) {
+    int dd = blockIdx.x * blockDim.x + threadIdx.x;
+    if (dd >= d) {
+        return;
+    }
+    for (int tt = t - 1; tt >= 0; tt--) {
+        float dl = delta[tt * d + dd];
+        float ut = u[tt * d + dd];
+        float gy = dy[tt * d + dd];
+        float acc_u = 0.0f;
+        float acc_delta = 0.0f;
+        for (int nn = 0; nn < n; nn++) {
+            int hi = dd * n + nn;
+            float h_t = hs[((size_t)tt * d + dd) * n + nn];
+            float h_prev = tt > 0 ? hs[((size_t)(tt - 1) * d + dd) * n + nn] : 0.0f;
+            float gh = C[tt * n + nn] * gy + carry[hi];
+            float decay = expf(dl * A[hi]);
+            size_t slab = ((size_t)dd * t + tt) * n + nn;
+            dCpart[slab] = gy * h_t;
+            acc_delta += gh * B[tt * n + nn] * ut;
+            dBpart[slab] = gh * dl * ut;
+            acc_u += gh * dl * B[tt * n + nn];
+            float g_decay = gh * h_prev;
+            dA[hi] += g_decay * decay * dl;
+            acc_delta += g_decay * decay * A[hi];
+            carry[hi] = gh * decay;
+        }
+        du[tt * d + dd] = acc_u;
+        ddelta[tt * d + dd] = acc_delta;
+    }
+}
+
+// out[t, nn] = sum over channels dd of part[dd, t, nn]. One thread per (t, nn).
+extern "C" __global__ void reduce_over_d(const float* part, float* out, int t, int d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t * n) {
+        return;
+    }
+    int tt = i / n;
+    int nn = i % n;
+    float acc = 0.0f;
+    for (int dd = 0; dd < d; dd++) {
+        acc += part[((size_t)dd * t + tt) * n + nn];
+    }
+    out[i] = acc;
 }
 "#;
