@@ -14,6 +14,9 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Quickstart smoke test
         run: bash examples/quickstart.sh
+      - name: Replay the golden manifest
+        # Fails if training results changed since examples/golden/linux.json was recorded.
+        run: cargo run -q --release -p tpt-llm --locked -- replay examples/golden/linux.json
       - name: no_std build
         run: |
           cargo build -p tpt-llm-core -p tpt-llm-token -p tpt-llm-model -p tpt-llm-opt -p tpt-llm-rt -p tpt-llm-grad --target thumbv6m-none-eabi

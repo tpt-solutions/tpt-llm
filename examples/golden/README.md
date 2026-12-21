@@ -11,4 +11,5 @@ CHANGELOG:
     cp target/quickstart/transformer.json examples/golden/windows.json
 
 Results are compared bit for bit, so a golden manifest is tied to the platform it was
-made on. A Linux manifest needs to be made on Linux and added as `linux.json`.
+made on. `linux.json` was recorded on Linux (WSL Ubuntu) and matches `windows.json` in every
+result field; only `git_commit` differs. The Linux job in CI replays it.
