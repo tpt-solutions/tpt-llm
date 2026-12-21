@@ -28,6 +28,12 @@ The quickstart builds a shard from `examples/data/sample.txt`, deduplicates it, 
 | `generate <checkpoint> --tokenizer model.txt --prompt TEXT [--tokens N] [--temperature T] [--top-k K] [--seed S]` | Sample text from a checkpoint. Temperature 0 is greedy. |
 | `check-grad [--arch A] [--dim D] ... [--samples N]` | Compare the autodiff gradient with finite differences on a random sequence for a model shape, so you can check your own configuration. Exit status 1 if the error is above tolerance. |
 | `replay <manifest.json>` | Rerun the training a manifest describes and check the result matches bit for bit. |
+| `verify <manifest.json>` | Check a recorded run against the files on disk (shard checksum, shard body, tokenizer fingerprint) without retraining. Exit status 1 on any failure. |
+| `shard info <shard.tpts>` | Print the documents, tokens, dtype and checksum of a shard, and check the checksum. |
+| `estimate [<shard.tpts>] [--vocab N] [model and run flags]` | Predict the parameter count, memory and run time of a `train` run before starting it. The time model is calibrated on one CPU, so measure a short run to calibrate on yours. |
+| `report <metrics.csv> --out run.html` | Write one self-contained HTML page for a run: loss and validation curves, gradient norm, and where rollbacks happened. |
+| `init <dir>` | Create a starter project: a training config, a README with the steps, and the data and checkpoint folders. |
+| `--version` | Print the tool version. Run manifests record it too. |
 | `scale simulate [--world N] [--quorum Q] [--steps S] [--drop STEP:RANK]...` | Run the simulated data-parallel cluster. |
 
 ## `train` options
@@ -64,7 +70,9 @@ Each step's smoothed loss is compared with the lowest smoothed loss seen so far.
 
 A checkpoint holds the weights, the AdamW moments and the step count, with a checksum. Resuming from one reproduces the uninterrupted run exactly; this is tested.
 
-A manifest records the arguments after config expansion, the tool version and git commit, the shard checksum, and the final loss and a hash of the weights. `replay` reruns those arguments and reports any field that differs. It refuses runs that resumed from a checkpoint, because the start state is not in the manifest.
+A checkpoint also records the shard checksum it was trained on. Resuming on a different shard is refused unless `--force-shard` is given. Passing `--tokenizer` to `train` records a fingerprint of that tokenizer file in the checkpoint; `generate` refuses a different tokenizer, and a resumed run keeps the one it started with. Checkpoints written by earlier versions (format 1) cannot be read; train again.
+
+A manifest records the arguments after config expansion, the tool version and git commit, the shard checksum, the tokenizer fingerprint, and the final loss and a hash of the weights. `replay` reruns those arguments and reports any field that differs. `verify` checks the same record against the files without retraining. It refuses runs that resumed from a checkpoint, because the start state is not in the manifest.
 
 ## Examples
 

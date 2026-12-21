@@ -8,6 +8,7 @@ Runnable starting points. Every command here is run from the repository root.
 | [configs/](configs/) | Training configs: `transformer.toml`, `mamba.toml`, `rwkv.toml`, `mlp.toml`, and `transformer-gpu.toml` (needs `--features gpu`). |
 | [data/sample.txt](data/sample.txt) | 33 short paragraphs of original text for smoke tests. |
 | [fetch-gutenberg.sh](fetch-gutenberg.sh), [fetch-gutenberg.ps1](fetch-gutenberg.ps1) | Download public-domain Project Gutenberg books and write one paragraph per line. |
+| [golden/](golden/) | The recorded Windows quickstart manifest. CI replays it to catch changes in training results. |
 | [starter/](starter/) | A standalone project that uses the crates as a library. Copy it out to start your own. |
 
 ## Quickstart output
@@ -32,7 +33,12 @@ validation loss 11.2532 (perplexity 77125.86); uniform guess 6.2383
 wrote manifest target/quickstart/transformer.json
 == 4. sample text from the checkpoint
 The lighthouse n lightin wouin wouit. lightooklastered fortered for onl everyed for toe for to everyed forlow come for the beam and stiand,
-== 5. replay the manifest
+== 5. check the record against the files, without retraining
+ok   shard checksum 0x5d399ce40f248739 (recorded 0x5d399ce40f248739)
+ok   shard body matches its checksum: target/quickstart/sample.tpts
+ok   tokenizer target/quickstart/sample.tok (0x45d63b489c7f1a62, recorded 0x45d63b489c7f1a62)
+run: 150 steps, 0 rollbacks, parameters 0x077c9b141abfe86b
+== 6. replay the manifest
 replay matches: 150 steps, parameters 0x77c9b141abfe86b
 ```
 

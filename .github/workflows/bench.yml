@@ -1,0 +1,26 @@
+# Weekly timing run. It reruns the benchmarks and the fixed training run, and keeps the
+# result as an artifact so timings can be compared over time. It does not fail on a
+# slowdown yet: a regression gate needs a baseline recorded on one fixed runner.
+name: Benchmarks
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rerun benchmarks
+        run: bash examples/update-benchmarks.sh
+      - name: Keep the generated timings
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks
+          path: BENCHMARKS.md

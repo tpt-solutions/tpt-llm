@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p tpt-llm
+      - run: cargo build --release --locked -p tpt-llm
       - name: Package
         shell: bash
         run: |
@@ -26,7 +26,23 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           mkdir dist
           cp "$bin" README.md LICENSE-MIT LICENSE-APACHE dist/
-          tar -czf "tpt-llm-${{ runner.os }}.tar.gz" -C dist .
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # Windows users expect a zip; the other platforms get a tarball.
+            (cd dist && 7z a -tzip "../tpt-llm-${{ runner.os }}.zip" . >/dev/null)
+          else
+            tar -czf "tpt-llm-${{ runner.os }}.tar.gz" -C dist .
+          fi
+      - name: Checksum
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null; then
+            sha256sum tpt-llm-${{ runner.os }}.* > tpt-llm-${{ runner.os }}.sha256
+          else
+            shasum -a 256 tpt-llm-${{ runner.os }}.* > tpt-llm-${{ runner.os }}.sha256
+          fi
       - uses: softprops/action-gh-release@v2
         with:
-          files: tpt-llm-*.tar.gz
+          files: |
+            tpt-llm-*.tar.gz
+            tpt-llm-*.zip
+            tpt-llm-*.sha256

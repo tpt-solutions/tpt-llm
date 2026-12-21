@@ -9,7 +9,7 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p tpt-llm
+RUN cargo build --release --locked -p tpt-llm
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/tpt-llm /usr/local/bin/tpt-llm

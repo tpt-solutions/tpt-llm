@@ -6,6 +6,7 @@
 # Paths are relative to the directory you run from. A shard path given on the command
 # line overrides `shard`.
 shard = "target/quickstart/sample.tpts"
+tokenizer = "target/quickstart/sample.tok"
 arch = "transformer"
 dim = 32
 hidden = 64

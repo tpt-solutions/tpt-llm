@@ -38,7 +38,7 @@ impl Format {
     }
 }
 
-fn input_files(path: &Path, format: &Format) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+pub(crate) fn input_files(path: &Path, format: &Format) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     if !path.is_dir() {
         return Ok(vec![path.to_path_buf()]);
     }

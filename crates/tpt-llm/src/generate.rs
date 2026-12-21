@@ -4,7 +4,7 @@ use std::path::Path;
 
 use tpt_llm_rt::{Rng, SplitMix64};
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{self, Checkpoint};
 use crate::tokenizer::Tokenizer;
 use crate::{flag_str, ok, split_flags, usage_error, value, CliResult};
 
@@ -59,9 +59,44 @@ pub fn sample(logits: &[f32], temperature: f32, top_k: usize, rng: &mut impl Rng
     order[order.len() - 1]
 }
 
+/// Logits for a window of tokens, from the CPU model or from the GPU forward pass.
+enum Forward {
+    Cpu(tpt_llm_grad::lm::TinyLm),
+    #[cfg(feature = "gpu")]
+    Gpu(tpt_llm_gpu::GpuLm),
+}
+
+impl Forward {
+    fn logits(&self, window: &[usize]) -> Result<Vec<f32>, String> {
+        match self {
+            Forward::Cpu(model) => Ok(model.logits(window)),
+            #[cfg(feature = "gpu")]
+            Forward::Gpu(gpu) => gpu.logits(window).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Builds the forward pass for `--gpu`: the model uploaded to the first CUDA device.
+fn forward_for(model: tpt_llm_grad::lm::TinyLm, use_gpu: bool) -> Result<Forward, String> {
+    if !use_gpu {
+        return Ok(Forward::Cpu(model));
+    }
+    #[cfg(feature = "gpu")]
+    {
+        let device = tpt_llm_gpu::Device::open(0).map_err(|e| format!("--gpu: {e}"))?;
+        let gpu = tpt_llm_gpu::GpuLm::new(&device, &model).map_err(|e| format!("--gpu: {e}"))?;
+        Ok(Forward::Gpu(gpu))
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = model;
+        Err("--gpu: this build has no GPU support; rebuild tpt-llm with --features gpu".into())
+    }
+}
+
 /// Runs `tpt-llm generate <checkpoint> --tokenizer model.txt --prompt TEXT`.
 pub fn generate(args: &[String]) -> CliResult {
-    let (pos, kv, _) = match split_flags(args, VALUED, &[]) {
+    let (pos, kv, flags) = match split_flags(args, VALUED, &["--gpu"]) {
         Ok(v) => v,
         Err(e) => return usage_error(&e),
     };
@@ -87,9 +122,22 @@ pub fn generate(args: &[String]) -> CliResult {
         Err(e) => return usage_error(&e),
     };
 
+    let use_gpu = flags.contains(&"--gpu");
     let ck = Checkpoint::load(Path::new(ckpt_path))?;
-    let model = ck.model()?;
+    let forward = match forward_for(ck.model()?, use_gpu) {
+        Ok(f) => f,
+        Err(e) => return usage_error(&e),
+    };
     let vocab = ck.config.vocab;
+    let recorded = ck.provenance.tokenizer_fnv;
+    if recorded != 0 {
+        let (_, fnv) = checkpoint::file_fnv(Path::new(tok_path))?;
+        if fnv != recorded {
+            return usage_error(&format!(
+                "{tok_path} is not the tokenizer this checkpoint was trained with"
+            ));
+        }
+    }
     let tok = match Tokenizer::load(tok_path) {
         Ok(t) => t,
         Err(e) => return usage_error(&e),
@@ -111,7 +159,10 @@ pub fn generate(args: &[String]) -> CliResult {
     for _ in 0..tokens {
         let start = ids.len().saturating_sub(ck.ctx);
         let window = &ids[start..];
-        let logits = model.logits(window);
+        let logits = match forward.logits(window) {
+            Ok(l) => l,
+            Err(e) => return usage_error(&e),
+        };
         let last = &logits[(window.len() - 1) * vocab..];
         let next = sample(last, temperature, top_k, &mut rng);
         ids.push(next);

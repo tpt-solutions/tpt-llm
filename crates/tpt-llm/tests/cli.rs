@@ -380,7 +380,7 @@ fn config_file_drives_a_run() {
     ok(run(&args(&["train", "--config", config.to_str().unwrap()])).unwrap());
     let csv = fs::read_to_string(dir.join("m.csv")).unwrap();
     assert!(
-        csv.starts_with("step,train_loss,val_loss,lr,grad_norm\n1,"),
+        csv.starts_with("step,train_loss,val_loss,lr,grad_norm,event\n1,"),
         "{csv}"
     );
     assert_eq!(csv.lines().count(), 3, "header plus two steps: {csv}");
@@ -388,8 +388,8 @@ fn config_file_drives_a_run() {
         .lines()
         .nth(1)
         .unwrap()
-        .rsplit(',')
-        .next()
+        .split(',')
+        .nth(4)
         .unwrap()
         .parse()
         .unwrap();
@@ -528,4 +528,468 @@ fn example_configs_parse_as_toml_and_name_known_flags() {
         let table: toml::Table = text.parse().unwrap_or_else(|e| panic!("{path}: {e}"));
         assert!(table.contains_key("arch"), "{name} should set arch");
     }
+}
+
+#[test]
+fn config_accepts_the_equals_form() {
+    let dir = scratch("config-equals");
+    let shard = build_shard(&dir, 20);
+    let config = dir.join("run.toml");
+    fs::write(
+        &config,
+        format!(
+            "arch = \"rwkv\"\ndim = 8\nctx = 8\nsteps = 2\nmetrics = \"{}\"\n",
+            dir.join("eq.csv").display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let arg = format!("--config={}", config.display());
+    ok(run(&args(&["train", shard.to_str().unwrap(), &arg])).unwrap());
+    assert!(dir.join("eq.csv").exists());
+}
+
+#[test]
+fn resume_refuses_another_shard_unless_forced() {
+    let dir = scratch("resume-shard");
+    let shard = build_shard(&dir, 20);
+    let ckpt = dir.join("c.ckpt");
+    let base = [
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--checkpoint",
+        ckpt.to_str().unwrap(),
+        "--checkpoint-every",
+        "1",
+    ];
+    ok(run(&args(&[&base[..], &["--steps", "2"]].concat())).unwrap());
+
+    let other_dir = scratch("resume-shard-other");
+    let other = build_shard(&other_dir, 21);
+    let resume = ckpt.to_str().unwrap();
+    let on_other = [
+        "train",
+        other.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--resume",
+        resume,
+        "--steps",
+        "4",
+    ];
+    let refused = run(&args(&on_other)).unwrap();
+    assert_eq!(refused.status, 2, "{}", refused.stdout);
+    assert!(
+        refused.stdout.contains("different shard"),
+        "{}",
+        refused.stdout
+    );
+
+    let mut forced: Vec<&str> = on_other.to_vec();
+    forced.push("--force-shard");
+    ok(run(&args(&forced)).unwrap());
+}
+
+#[test]
+fn generate_refuses_a_tokenizer_the_model_was_not_trained_with() {
+    let dir = scratch("tok-check");
+    let shard = build_shard(&dir, 20);
+    let tok = dir.join("data.tok");
+    let ckpt = dir.join("t.ckpt");
+    ok(run(&args(&[
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--steps",
+        "2",
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--checkpoint",
+        ckpt.to_str().unwrap(),
+    ]))
+    .unwrap());
+
+    // A different text gives a different tokenizer. (Near-identical corpora can learn the
+    // same merges, and then the tokenizer is genuinely the same.)
+    let other_dir = scratch("tok-check-other");
+    let input = other_dir.join("corpus.txt");
+    let unrelated: String = (0..30)
+        .map(|i| format!("Entry {i}: zxq vvk wjw ppl {}\n", i * 7))
+        .collect();
+    fs::write(&input, unrelated).unwrap();
+    ok(run(&args(&[
+        "shard",
+        "build",
+        input.to_str().unwrap(),
+        other_dir.join("data.tpts").to_str().unwrap(),
+        "--vocab",
+        "300",
+    ]))
+    .unwrap());
+    let wrong = other_dir.join("data.tok");
+    assert_ne!(
+        fs::read(&wrong).unwrap(),
+        fs::read(&tok).unwrap(),
+        "the two tokenizers must differ"
+    );
+    let refused = run(&args(&[
+        "generate",
+        ckpt.to_str().unwrap(),
+        "--tokenizer",
+        wrong.to_str().unwrap(),
+        "--prompt",
+        "the",
+        "--tokens",
+        "3",
+    ]))
+    .unwrap();
+    assert_eq!(refused.status, 2, "{}", refused.stdout);
+    assert!(
+        refused.stdout.contains("not the tokenizer"),
+        "{}",
+        refused.stdout
+    );
+
+    ok(run(&args(&[
+        "generate",
+        ckpt.to_str().unwrap(),
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--prompt",
+        "the",
+        "--tokens",
+        "3",
+    ]))
+    .unwrap());
+}
+
+#[test]
+fn verify_passes_a_recorded_run_and_fails_after_the_shard_changes() {
+    let dir = scratch("verify");
+    let shard = build_shard(&dir, 20);
+    let tok = dir.join("data.tok");
+    let manifest = dir.join("run.json");
+    ok(run(&args(&[
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--steps",
+        "2",
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]))
+    .unwrap());
+    let good = run(&args(&["verify", manifest.to_str().unwrap()])).unwrap();
+    assert_eq!(good.status, 0, "{}", good.stdout);
+    assert!(!good.stdout.contains("FAIL"), "{}", good.stdout);
+
+    let other = build_shard(&scratch("verify-other"), 25);
+    fs::copy(&other, &shard).unwrap();
+    let bad = run(&args(&["verify", manifest.to_str().unwrap()])).unwrap();
+    assert_eq!(bad.status, 1, "{}", bad.stdout);
+    assert!(bad.stdout.contains("FAIL"), "{}", bad.stdout);
+}
+
+#[test]
+fn shard_info_reports_and_detects_corruption() {
+    let dir = scratch("info");
+    let shard = build_shard(&dir, 20);
+    let good = run(&args(&["shard", "info", shard.to_str().unwrap()])).unwrap();
+    assert_eq!(good.status, 0, "{}", good.stdout);
+    assert!(good.stdout.contains("documents: 20"), "{}", good.stdout);
+    assert!(good.stdout.contains("(ok)"), "{}", good.stdout);
+
+    let mut bytes = fs::read(&shard).unwrap();
+    bytes[48] ^= 0x01; // the first token: the structure stays valid, the checksum does not
+    fs::write(&shard, bytes).unwrap();
+    let bad = run(&args(&["shard", "info", shard.to_str().unwrap()])).unwrap();
+    assert_eq!(bad.status, 1, "{}", bad.stdout);
+    assert!(bad.stdout.contains("MISMATCH"), "{}", bad.stdout);
+}
+
+#[test]
+fn shard_build_writes_a_provenance_card() {
+    let dir = scratch("card");
+    let input = dir.join("corpus.txt");
+    fs::write(&input, corpus(12)).unwrap();
+    let shard = dir.join("c.tpts");
+    ok(run(&args(&[
+        "shard",
+        "build",
+        input.to_str().unwrap(),
+        shard.to_str().unwrap(),
+        "--vocab",
+        "300",
+        "--license",
+        "CC0-1.0",
+    ]))
+    .unwrap());
+    let card = fs::read_to_string(dir.join("c.tpts.card.json")).unwrap();
+    assert!(card.contains("tpt-llm-card/1"), "{card}");
+    assert!(card.contains("CC0-1.0"), "{card}");
+    assert!(card.contains("\"fnv\""), "{card}");
+}
+
+#[test]
+fn report_writes_a_page_from_a_run() {
+    let dir = scratch("report");
+    let shard = build_shard(&dir, 20);
+    let csv = dir.join("m.csv");
+    ok(run(&args(&[
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--steps",
+        "3",
+        "--metrics",
+        csv.to_str().unwrap(),
+    ]))
+    .unwrap());
+    let html = dir.join("run.html");
+    ok(run(&args(&[
+        "report",
+        csv.to_str().unwrap(),
+        "--out",
+        html.to_str().unwrap(),
+    ]))
+    .unwrap());
+    let page = fs::read_to_string(&html).unwrap();
+    assert!(page.contains("<svg"));
+    assert!(page.contains("Training loss"));
+}
+
+#[test]
+fn estimate_reports_size_and_time() {
+    let out = ok(run(&args(&[
+        "estimate",
+        "--vocab",
+        "2048",
+        "--arch",
+        "transformer",
+        "--dim",
+        "320",
+        "--hidden",
+        "1280",
+        "--heads",
+        "4",
+        "--layers",
+        "6",
+        "--ctx",
+        "128",
+        "--steps",
+        "3000",
+        "--batch",
+        "8",
+    ]))
+    .unwrap());
+    assert!(out.contains("8699008 parameters"), "{out}");
+    assert!(out.contains("time: about"), "{out}");
+}
+
+#[test]
+fn init_creates_a_project_and_refuses_a_used_directory() {
+    let dir = scratch("init").join("project");
+    ok(run(&args(&["init", dir.to_str().unwrap()])).unwrap());
+    for file in [
+        "tpt-llm.toml",
+        "README.md",
+        ".gitignore",
+        "data/.gitkeep",
+        "checkpoints/.gitkeep",
+    ] {
+        assert!(dir.join(file).exists(), "missing {file}");
+    }
+    let again = run(&args(&["init", dir.to_str().unwrap()])).unwrap();
+    assert_eq!(again.status, 2, "{}", again.stdout);
+}
+
+#[test]
+fn replay_detects_a_changed_tokenizer() {
+    let dir = scratch("replay-tok");
+    let shard = build_shard(&dir, 20);
+    let tok = dir.join("data.tok");
+    let manifest = dir.join("run.json");
+    ok(run(&args(&[
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "rwkv",
+        "--dim",
+        "8",
+        "--ctx",
+        "8",
+        "--steps",
+        "2",
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]))
+    .unwrap());
+    // Same shard, different tokenizer file at the same path.
+    let mut text = fs::read_to_string(&tok).unwrap();
+    text.push_str("\n# edited\n");
+    fs::write(&tok, text).unwrap();
+    let out = run(&args(&["replay", manifest.to_str().unwrap()])).unwrap();
+    assert_eq!(out.status, 1, "{}", out.stdout);
+    assert!(
+        out.stdout.contains("tokenizer fingerprint"),
+        "{}",
+        out.stdout
+    );
+}
+
+/// Trains a tiny transformer checkpoint and its tokenizer. Returns `(checkpoint, tokenizer)`.
+fn tiny_transformer(name: &str) -> (PathBuf, PathBuf) {
+    let dir = scratch(name);
+    let shard = build_shard(&dir, 20);
+    let tok = dir.join("data.tok");
+    let ckpt = dir.join("t.ckpt");
+    ok(run(&args(&[
+        "train",
+        shard.to_str().unwrap(),
+        "--arch",
+        "transformer",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--hidden",
+        "32",
+        "--layers",
+        "1",
+        "--ctx",
+        "16",
+        "--steps",
+        "2",
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--checkpoint",
+        ckpt.to_str().unwrap(),
+    ]))
+    .unwrap());
+    (ckpt, tok)
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn generate_gpu_needs_a_build_with_the_gpu_feature() {
+    let (ckpt, tok) = tiny_transformer("gen-gpu-off");
+    let out = run(&args(&[
+        "generate",
+        ckpt.to_str().unwrap(),
+        "--tokenizer",
+        tok.to_str().unwrap(),
+        "--prompt",
+        "the",
+        "--gpu",
+    ]))
+    .unwrap();
+    assert_eq!(out.status, 2, "{}", out.stdout);
+    assert!(out.stdout.contains("--features gpu"), "{}", out.stdout);
+}
+
+/// With the feature on, greedy generation on the GPU must print what the CPU prints.
+/// Needs a CUDA device: with `TPT_GPU_REQUIRED=1` a missing device fails the test.
+#[cfg(feature = "gpu")]
+#[test]
+fn generate_gpu_matches_the_cpu_greedy_text() {
+    let (ckpt, tok) = tiny_transformer("gen-gpu-on");
+    let base = |extra: &[&str]| {
+        let mut v = vec![
+            "generate",
+            ckpt.to_str().unwrap(),
+            "--tokenizer",
+            tok.to_str().unwrap(),
+            "--prompt",
+            "the quick",
+            "--tokens",
+            "24",
+            "--temperature",
+            "0",
+        ];
+        v.extend_from_slice(extra);
+        args(&v)
+    };
+    let cpu = ok(run(&base(&[])).unwrap());
+    let gpu = run(&base(&["--gpu"])).unwrap();
+    if gpu.status != 0 && std::env::var("TPT_GPU_REQUIRED").as_deref() != Ok("1") {
+        eprintln!("no GPU ({}); skipping", gpu.stdout.trim());
+        return;
+    }
+    assert_eq!(ok(gpu), cpu);
+}
+
+/// `train --gpu` on a transformer runs the forward and backward pass on the device. Its
+/// metrics must be reproducible run to run. Needs a CUDA device: with `TPT_GPU_REQUIRED=1` a
+/// missing device fails the test.
+#[cfg(feature = "gpu")]
+#[test]
+fn train_gpu_transformer_is_reproducible() {
+    let dir = scratch("train-gpu");
+    let shard = build_shard(&dir, 20);
+    let run = |name: &str| {
+        let metrics = dir.join(format!("{name}.csv"));
+        let out = run(&args(&[
+            "train",
+            shard.to_str().unwrap(),
+            "--arch",
+            "transformer",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--hidden",
+            "32",
+            "--layers",
+            "1",
+            "--ctx",
+            "16",
+            "--steps",
+            "6",
+            "--batch",
+            "2",
+            "--gpu",
+            "--metrics",
+            metrics.to_str().unwrap(),
+        ]))
+        .unwrap();
+        if out.status != 0 && std::env::var("TPT_GPU_REQUIRED").as_deref() != Ok("1") {
+            return None;
+        }
+        ok(out);
+        Some(fs::read(&metrics).unwrap())
+    };
+    let Some(first) = run("a") else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    let second = run("b").expect("the second run has the device the first run had");
+    assert_eq!(first, second, "GPU training metrics differ between runs");
 }

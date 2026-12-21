@@ -8,10 +8,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown, thumbv6m-none-eabi
+          targets: thumbv6m-none-eabi
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
       - name: Quickstart smoke test
         run: bash examples/quickstart.sh
       - name: no_std build
@@ -30,4 +30,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
+      - name: Quickstart smoke test
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File examples/quickstart.ps1
+      - name: Replay the golden manifest
+        # Fails if training results changed since examples/golden/windows.json was recorded.
+        run: cargo run -q --release -p tpt-llm --locked -- replay examples/golden/windows.json

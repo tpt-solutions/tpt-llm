@@ -9,6 +9,8 @@
 //! | arch | 1 | 0 transformer, 1 mamba, 2 rwkv |
 //! | shape | 7 × 8 | vocab, dim, heads, hidden, state, layers, ctx |
 //! | steps done | 8 | optimiser steps completed |
+//! | shard checksum | 8 | FNV-1a checksum from the shard header (0 if unknown) |
+//! | tokenizer fingerprint | 8 | FNV-1a of the tokenizer file (0 if none was given) |
 //! | lr | 4 | learning rate in use when saved (f32) |
 //! | adam steps | 8 | AdamW step count |
 //! | params | 8 + 4n | length, then the flat parameter vector |
@@ -23,11 +25,22 @@ use tpt_llm_grad::lm::{Arch, LmConfig, TinyLm};
 use tpt_llm_opt::AdamWState;
 
 const MAGIC: &[u8; 8] = b"TPTCKPT1";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+/// Facts that tie a checkpoint to the shard and tokenizer it was trained with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Checksum stored in the shard header.
+    pub shard_checksum: u64,
+    /// Fingerprint of the tokenizer file, or 0 when no tokenizer was given.
+    pub tokenizer_fnv: u64,
+}
 
 /// Everything needed to continue a training run exactly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
+    /// The shard and tokenizer this run used.
+    pub provenance: Provenance,
     /// Model shape.
     pub config: LmConfig,
     /// Context length the model was trained with.
@@ -42,14 +55,55 @@ pub struct Checkpoint {
     pub params: Vec<f32>,
 }
 
+/// Incremental FNV-1a, 64-bit.
+#[derive(Clone, Copy, Debug)]
+pub struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    /// Adds `bytes` to the hash.
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    /// The hash of everything added so far.
+    pub fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 /// FNV-1a, 64-bit.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut h = Fnv::default();
+    h.update(bytes);
+    h.finish()
+}
+
+/// FNV-1a of a file's contents, read in chunks, so large corpora are not loaded whole.
+/// Returns the length in bytes and the hash.
+pub fn file_fnv(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut h = Fnv::default();
+    let mut len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        len += n as u64;
     }
-    h
+    Ok((len, h.finish()))
 }
 
 fn arch_code(arch: Arch) -> u8 {
@@ -71,8 +125,16 @@ fn arch_from_code(code: u8) -> Result<Arch, String> {
 
 impl Checkpoint {
     /// Snapshot of a model, its optimiser state and progress.
-    pub fn capture(model: &TinyLm, adam: AdamWState, ctx: usize, steps_done: u64, lr: f32) -> Self {
+    pub fn capture(
+        model: &TinyLm,
+        adam: AdamWState,
+        ctx: usize,
+        steps_done: u64,
+        lr: f32,
+        provenance: Provenance,
+    ) -> Self {
         Checkpoint {
+            provenance,
             config: model.config(),
             ctx,
             steps_done,
@@ -100,6 +162,8 @@ impl Checkpoint {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
         out.extend_from_slice(&self.steps_done.to_le_bytes());
+        out.extend_from_slice(&self.provenance.shard_checksum.to_le_bytes());
+        out.extend_from_slice(&self.provenance.tokenizer_fnv.to_le_bytes());
         out.extend_from_slice(&self.lr.to_le_bytes());
         out.extend_from_slice(&self.adam.steps.to_le_bytes());
         for values in [&self.params, &self.adam.m, &self.adam.v] {
@@ -115,7 +179,7 @@ impl Checkpoint {
 
     /// Parses and validates a checkpoint. Corruption is reported as a checksum error.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 8 + 4 + 1 + 7 * 8 + 8 + 4 + 8 + 8 {
+        if bytes.len() < 8 + 4 + 1 + 7 * 8 + 8 + 8 + 8 + 4 + 8 + 8 {
             return Err("checkpoint is truncated".into());
         }
         let (body, tail) = bytes.split_at(bytes.len() - 8);
@@ -132,7 +196,9 @@ impl Checkpoint {
         }
         let version = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
         if version != VERSION {
-            return Err(format!("unsupported checkpoint version {version}"));
+            return Err(format!(
+                "checkpoint format version {version} is not supported (this tool reads version {VERSION}); train again to get a current checkpoint"
+            ));
         }
         let arch = arch_from_code(r.take(1)?[0])?;
         let mut shape = [0usize; 7];
@@ -150,6 +216,10 @@ impl Checkpoint {
             arch,
         };
         let steps_done = r.u64()?;
+        let provenance = Provenance {
+            shard_checksum: r.u64()?,
+            tokenizer_fnv: r.u64()?,
+        };
         let lr = f32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
         let adam_steps = r.u64()?;
         let params = r.f32_vec()?;
@@ -159,6 +229,7 @@ impl Checkpoint {
             return Err("checkpoint has trailing data".into());
         }
         Ok(Checkpoint {
+            provenance,
             config,
             ctx,
             steps_done,
@@ -239,7 +310,7 @@ mod tests {
             m: vec![0.5; model.num_params()],
             v: vec![0.25; model.num_params()],
         };
-        Checkpoint::capture(&model, adam, 8, 3, 0.01)
+        Checkpoint::capture(&model, adam, 8, 3, 0.01, Provenance::default())
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tpt_llm_rt::SplitMix64;
 use tpt_llm_shard::mmap::MappedShard;
 use tpt_llm_shard::{ShardError, ShardReader};
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{self, Checkpoint, Provenance};
 use crate::config;
 use crate::manifest::{self, Recorded};
 use crate::{flag_str, ok, split_flags, usage_error, usage_out, value, CliResult, Output};
@@ -40,10 +40,11 @@ pub const VALUED: &[&str] = &[
     "--manifest",
     "--spike",
     "--max-rollbacks",
+    "--tokenizer",
 ];
 
 /// Flags that take no value, for `train`.
-pub const BARE: &[&str] = &["--gpu"];
+pub const BARE: &[&str] = &["--gpu", "--force-shard"];
 
 /// Output flags. Replaying a manifest drops them so it writes nothing.
 pub const SIDE_OUTPUTS: &[&str] = &[
@@ -93,6 +94,7 @@ pub fn dispatch(merged: &[String]) -> Result<(Output, Option<Recorded>), Box<dyn
             "--manifest",
             "--spike",
             "--max-rollbacks",
+            "--tokenizer",
         ],
         "transformer" => &["--state"],
         "mamba" => &["--heads", "--hidden"],
@@ -148,25 +150,25 @@ fn arch_name(arch: Arch) -> &'static str {
 }
 
 /// Parsed `TinyLm` options.
-struct LmArgs {
-    arch: Arch,
-    steps: usize,
-    dim: usize,
-    hidden: usize,
-    heads: usize,
-    ctx: usize,
-    layers: usize,
-    state: usize,
-    lr: f32,
-    seed: u32,
-    val_frac: f32,
-    batch: usize,
-    ckpt_every: usize,
-    spike: f32,
-    max_rollbacks: usize,
+pub(crate) struct LmArgs {
+    pub(crate) arch: Arch,
+    pub(crate) steps: usize,
+    pub(crate) dim: usize,
+    pub(crate) hidden: usize,
+    pub(crate) heads: usize,
+    pub(crate) ctx: usize,
+    pub(crate) layers: usize,
+    pub(crate) state: usize,
+    pub(crate) lr: f32,
+    pub(crate) seed: u32,
+    pub(crate) val_frac: f32,
+    pub(crate) batch: usize,
+    pub(crate) ckpt_every: usize,
+    pub(crate) spike: f32,
+    pub(crate) max_rollbacks: usize,
 }
 
-fn parse_lm(kv: &[(&str, &str)]) -> Result<LmArgs, String> {
+pub(crate) fn parse_lm(kv: &[(&str, &str)]) -> Result<LmArgs, String> {
     let arch = match flag_str(kv, "--arch").unwrap_or("transformer") {
         "mamba" => Arch::Mamba,
         "rwkv" => Arch::Rwkv,
@@ -437,6 +439,42 @@ fn train_lm(
             (fresh, lm.ctx)
         }
     };
+    // The tokenizer is optional. A resumed run keeps the one its checkpoint was trained
+    // with, and refuses a different one.
+    let given_tokenizer = match flag_str(kv, "--tokenizer") {
+        Some(p) => Some(checkpoint::file_fnv(Path::new(p))?.1),
+        None => None,
+    };
+    let stored = resume.as_ref().map(|ck| ck.provenance);
+    if let Some(ck) = &resume {
+        if ck.provenance.shard_checksum != shard_checksum
+            && !merged.iter().any(|a| a == "--force-shard")
+        {
+            return Ok((
+                usage_out(&format!(
+                    "this checkpoint was trained on a different shard (checksum {:#018x}, this shard {shard_checksum:#018x}); pass --force-shard to resume on it anyway",
+                    ck.provenance.shard_checksum
+                )),
+                None,
+            ));
+        }
+    }
+    let tokenizer_fnv = match (given_tokenizer, stored) {
+        (Some(g), Some(s)) if s.tokenizer_fnv != 0 && s.tokenizer_fnv != g => {
+            return Ok((
+                usage_out("--tokenizer is not the tokenizer this checkpoint was trained with"),
+                None,
+            ));
+        }
+        (Some(g), _) => g,
+        (None, Some(s)) => s.tokenizer_fnv,
+        (None, None) => 0,
+    };
+    let provenance = Provenance {
+        shard_checksum,
+        tokenizer_fnv,
+    };
+
     let train_seqs = index_windows(&reader, 0..n_train, ctx)?;
     let val_seqs = index_windows(&reader, n_train..n_docs, ctx)?;
     if train_seqs.is_empty() {
@@ -466,6 +504,16 @@ fn train_lm(
     if let Some(state) = adam_state {
         opt.load_state(state);
     }
+    // `--gpu` on a transformer also runs the forward and backward pass on the device. Other
+    // architectures, and the CPU, keep the host gradient.
+    let gpu_lm = if use_gpu && config.arch == Arch::Transformer {
+        match gpu_model(&model) {
+            Ok(g) => Some(g),
+            Err(e) => return Ok((usage_out(&e), None)),
+        }
+    } else {
+        None
+    };
     let backend_name = if backend.is_some() { "GPU" } else { "CPU" };
     let mut tape = match backend {
         Some(b) => Tape::with_backend(b),
@@ -482,14 +530,20 @@ fn train_lm(
     if resume.is_some() {
         let _ = writeln!(report, "resumed from step {start}");
     }
-    let mut metrics = String::from("step,train_loss,val_loss,lr,grad_norm\n");
+    if gpu_lm.is_some() {
+        let _ = writeln!(
+            report,
+            "forward and backward pass on the GPU; AdamW on the host"
+        );
+    }
+    let mut metrics = String::from("step,train_loss,val_loss,lr,grad_norm,event\n");
 
     let total = lm.steps;
     let every = (total / 10).max(1);
     // Recent states from which steps were taken, newest last. A loss is measured before its
     // step's update, so a bad update shows up one step late. The first failure in a row
     // rolls back one state, the second two, and so on, up to `HISTORY` states.
-    let initial = Checkpoint::capture(&model, opt.state(), ctx, start as u64, lr);
+    let initial = Checkpoint::capture(&model, opt.state(), ctx, start as u64, lr, provenance);
     let mut history: VecDeque<Checkpoint> = VecDeque::with_capacity(HISTORY);
     let mut consecutive = 0usize;
     let mut rollbacks = 0usize;
@@ -514,8 +568,11 @@ fn train_lm(
             .iter()
             .map(|seq| (&seq[..seq.len() - 1], &seq[1..]))
             .collect();
-        let before = Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr);
-        let (loss, grad_sq) = model.train_step_batch_monitored(&mut opt, &pairs, &mut tape);
+        let before = Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr, provenance);
+        let (loss, grad_sq) = match &gpu_lm {
+            Some(gpu) => gpu_train_step(gpu, &mut model, &mut opt, &pairs)?,
+            None => model.train_step_batch_monitored(&mut opt, &pairs, &mut tape),
+        };
         let grad_norm = grad_sq.sqrt();
         // The smoothed loss, not this batch's loss: one hard batch is normal, a trend is not.
         // A non-finite gradient is divergence even when the loss is still finite.
@@ -535,6 +592,7 @@ fn train_lm(
                 .into());
             }
             let failed_at = step + 1;
+            let _ = writeln!(metrics, "{failed_at},{loss},,{lr},{grad_norm},rollback");
             let depth = consecutive.min(history.len());
             let target = if depth == 0 {
                 initial.clone()
@@ -576,7 +634,10 @@ fn train_lm(
         let is_log = (step - 1) % every == 0 || step == total;
         let mut val_here = None;
         if is_log && !val_seqs.is_empty() {
-            let v = mean_loss(&model, &reader, &val_seqs, &mut tape)?;
+            let v = match &gpu_lm {
+                Some(gpu) => gpu_mean_loss(gpu, &model, &reader, &val_seqs)?,
+                None => mean_loss(&model, &reader, &val_seqs, &mut tape)?,
+            };
             val = Some(v);
             val_here = Some(v);
         }
@@ -591,10 +652,11 @@ fn train_lm(
             report.push('\n');
         }
         let val_field = val_here.map_or(String::new(), |v| v.to_string());
-        let _ = writeln!(metrics, "{step},{loss},{val_field},{lr},{grad_norm}");
+        let _ = writeln!(metrics, "{step},{loss},{val_field},{lr},{grad_norm},");
         if step % lm.ckpt_every == 0 || step == total {
             if let Some(p) = side_checkpoint {
-                Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr).save(p)?;
+                Checkpoint::capture(&model, opt.state(), ctx, step as u64, lr, provenance)
+                    .save(p)?;
             }
         }
     }
@@ -621,6 +683,7 @@ fn train_lm(
         final_val_bits: val.map(f32::to_bits),
         params_fnv: manifest::params_fnv(model.params()),
         shard_checksum,
+        tokenizer_fnv: provenance.tokenizer_fnv,
     };
     if let Some(p) = side_manifest {
         manifest::write(p, merged, &rec)?;
@@ -691,7 +754,7 @@ fn mean_loss(
 }
 
 /// One more than the largest token ID in the shard, found in a streaming pass.
-fn vocab_of(reader: &ShardReader<'_>) -> Result<usize, ShardError> {
+pub(crate) fn vocab_of(reader: &ShardReader<'_>) -> Result<usize, ShardError> {
     let mut max = 0u32;
     for i in 0..reader.num_docs() {
         max = reader.doc(i)?.iter().fold(max, u32::max);
@@ -709,6 +772,81 @@ fn write_summary(report: &mut String, first: f32, last: f32, val: Option<f32>, v
             (vocab as f32).ln()
         );
     }
+}
+
+/// One optimiser step on a batch, with the forward and backward pass on the device. The same
+/// arithmetic as `TinyLm::train_step_batch_monitored`: the mean gradient over the batch, its
+/// squared norm, then one AdamW step on the host. The device copy of the parameters is refreshed
+/// first, so rollbacks on the host take effect.
+#[cfg(feature = "gpu")]
+fn gpu_train_step(
+    gpu: &tpt_llm_gpu::GpuLm,
+    model: &mut TinyLm,
+    opt: &mut AdamW,
+    pairs: &[(&[usize], &[usize])],
+) -> Result<(f32, f32), Box<dyn Error>> {
+    use tpt_llm_core::Optimizer;
+    gpu.set_params(model.params())?;
+    gpu.clear_grads()?;
+    let n = pairs.len() as f32;
+    let mut loss = 0.0f32;
+    for (ids, targets) in pairs {
+        loss += gpu.loss_and_grad(ids, targets, 1.0 / n)? / n;
+    }
+    let grads = gpu.grads()?;
+    let grad_sq: f32 = grads.iter().map(|g| g * g).sum();
+    opt.step(model.params_mut(), &grads);
+    Ok((loss, grad_sq))
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_train_step(
+    _gpu: &(),
+    _model: &mut TinyLm,
+    _opt: &mut AdamW,
+    _pairs: &[(&[usize], &[usize])],
+) -> Result<(f32, f32), Box<dyn Error>> {
+    Err("this build has no GPU support".into())
+}
+
+/// Mean validation loss with the forward pass on the device. The device copy of the parameters
+/// is refreshed first: the host copy changes after every optimiser step.
+#[cfg(feature = "gpu")]
+fn gpu_mean_loss(
+    gpu: &tpt_llm_gpu::GpuLm,
+    model: &TinyLm,
+    reader: &ShardReader<'_>,
+    windows: &[Window],
+) -> Result<f32, Box<dyn Error>> {
+    gpu.set_params(model.params())?;
+    let mut total = 0.0f32;
+    for &w in windows {
+        let seq = read_window(reader, w)?;
+        total += gpu.loss(&seq[..seq.len() - 1], &seq[1..])?;
+    }
+    Ok(total / windows.len() as f32)
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_mean_loss(
+    _gpu: &(),
+    _model: &TinyLm,
+    _reader: &ShardReader<'_>,
+    _windows: &[Window],
+) -> Result<f32, Box<dyn Error>> {
+    Err("this build has no GPU support".into())
+}
+
+/// Uploads `model` to the first CUDA device for `--gpu` training.
+#[cfg(feature = "gpu")]
+fn gpu_model(model: &TinyLm) -> Result<tpt_llm_gpu::GpuLm, String> {
+    let device = tpt_llm_gpu::Device::open(0).map_err(|e| format!("--gpu: {e}"))?;
+    tpt_llm_gpu::GpuLm::new(&device, model).map_err(|e| format!("--gpu: {e}"))
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_model(_model: &TinyLm) -> Result<(), String> {
+    Err("this build has no GPU support; rebuild tpt-llm with --features gpu".into())
 }
 
 /// Builds the matrix-product backend for `--gpu`, or `None` for the CPU.

@@ -1,5 +1,5 @@
 # Quickstart: build a shard from the sample corpus, deduplicate it, train a small
-# transformer from a config file, sample text, and replay the run to check it.
+# transformer from a config file, sample text, verify the record, and replay the run.
 # Run from anywhere: powershell -ExecutionPolicy Bypass -File examples\quickstart.ps1
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -24,5 +24,8 @@ Invoke-Tpt train --config examples/configs/transformer.toml
 Write-Host '== 4. sample text from the checkpoint'
 Invoke-Tpt generate "$out/transformer.ckpt" --tokenizer "$out/sample.tok" --prompt 'The lighthouse' --tokens 40 --seed 1
 
-Write-Host '== 5. replay the manifest'
+Write-Host '== 5. check the record against the files, without retraining'
+Invoke-Tpt verify "$out/transformer.json"
+
+Write-Host '== 6. replay the manifest'
 Invoke-Tpt replay "$out/transformer.json"

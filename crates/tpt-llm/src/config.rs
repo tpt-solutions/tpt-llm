@@ -23,12 +23,19 @@ fn split_positional_count(args: &[String], valued: &[&str], bare: &[&str]) -> us
 /// Replaces `--config FILE` with the flags the file describes. Returns `args` unchanged
 /// when there is no `--config`.
 pub fn expand(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<String>, String> {
-    let Some(i) = args.iter().position(|a| a == "--config") else {
+    let Some(i) = args
+        .iter()
+        .position(|a| a == "--config" || a.starts_with("--config="))
+    else {
         return Ok(args.to_vec());
     };
-    let path = args.get(i + 1).ok_or("--config needs a file")?.clone();
+    // `--config FILE` takes the next argument; `--config=FILE` carries it.
+    let (path, consumed) = match args[i].strip_prefix("--config=") {
+        Some(p) => (p.to_string(), 1),
+        None => (args.get(i + 1).ok_or("--config needs a file")?.clone(), 2),
+    };
     let mut rest = args.to_vec();
-    rest.drain(i..i + 2);
+    rest.drain(i..i + consumed);
 
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let table: toml::Table = text.parse().map_err(|e| format!("{path}: {e}"))?;

@@ -28,6 +28,8 @@ pub struct Recorded {
     pub params_fnv: u64,
     /// Checksum stored in the shard header.
     pub shard_checksum: u64,
+    /// Fingerprint of the tokenizer file given to the run, or 0 when none was given.
+    pub tokenizer_fnv: u64,
 }
 
 /// FNV-1a 64 over the little-endian bytes of a parameter vector.
@@ -77,6 +79,7 @@ pub fn write(path: &Path, args: &[String], result: &Recorded) -> Result<(), Box<
             "final_val_loss_bits": result.final_val_bits,
             "params_fnv": hex(result.params_fnv),
             "shard_checksum": hex(result.shard_checksum),
+            "tokenizer_fnv": hex(result.tokenizer_fnv),
         }
     });
     std::fs::write(path, serde_json::to_string_pretty(&doc)? + "\n")?;
@@ -124,6 +127,11 @@ pub fn read(path: &Path) -> Result<(Vec<String>, Recorded), Box<dyn Error>> {
         final_val_bits: val,
         params_fnv: parse_hex(&r["params_fnv"], "params_fnv")?,
         shard_checksum: parse_hex(&r["shard_checksum"], "shard_checksum")?,
+        // Manifests written before tokenizer fingerprints existed record none.
+        tokenizer_fnv: match r.get("tokenizer_fnv") {
+            Some(v) => parse_hex(v, "tokenizer_fnv")?,
+            None => 0,
+        },
     };
     Ok((args, rec))
 }
@@ -144,6 +152,7 @@ mod tests {
             final_val_bits: None,
             params_fnv: 0xdead_beef,
             shard_checksum: 0x1234,
+            tokenizer_fnv: 0x5678,
         };
         write(&path, &args, &rec).unwrap();
         let (back_args, back) = read(&path).unwrap();
