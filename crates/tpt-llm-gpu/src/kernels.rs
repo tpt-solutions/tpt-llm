@@ -1,0 +1,428 @@
+//! The CUDA C kernels for the transformer forward pass. They are compiled at runtime with NVRTC
+//! (see `cuda.rs`), so no CUDA toolkit is needed to build this crate.
+//!
+//! Every kernel here is checked against the CPU result in `forward::tests`. Matrix products do
+//! not live here: they run through cuBLAS.
+//!
+//! Layout: all matrices are row-major f32, as in `tpt_llm_grad::Tape`. Token ids are i32.
+
+/// Names of the kernels in [`SOURCE`], looked up once when a device opens.
+pub const KERNEL_NAMES: &[&str] = &[
+    "embed_gather",
+    "rms_norm",
+    "gelu_inplace",
+    "add_into",
+    "bias_add",
+    "causal_attention",
+    "gelu_out",
+    "gelu_bwd",
+    "bias_grad",
+    "rms_norm_bwd",
+    "rms_gain_bwd",
+    "cross_entropy_bwd",
+    "embed_bwd",
+    "attn_probs",
+    "attn_out",
+    "attn_dp_ds",
+    "attn_dq",
+    "attn_dkdv",
+];
+
+/// Threads per block for the row kernels. Must be a power of two (rms_norm reduces by halving).
+pub const ROW_BLOCK: u32 = 128;
+/// Threads per block for the element-wise kernels.
+pub const ELEM_BLOCK: u32 = 256;
+
+/// The CUDA C source.
+pub const SOURCE: &str = r#"
+// One block per token: out[t, :] = table[ids[t], :].
+extern "C" __global__ void embed_gather(const float* table, const int* ids, float* out, int dim) {
+    const float* row = table + (size_t)ids[blockIdx.x] * dim;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        out[(size_t)blockIdx.x * dim + c] = row[c];
+    }
+}
+
+// One block per row: y = x / sqrt(mean(x^2) + eps) * gain. Matches tpt_llm_grad::Tape::rms_norm.
+// Launch with blockDim.x a power of two and shared memory of blockDim.x floats.
+extern "C" __global__ void rms_norm(const float* x, const float* gain, float* y, int dim, float eps) {
+    extern __shared__ float partial[];
+    const float* xr = x + (size_t)blockIdx.x * dim;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        s += xr[c] * xr[c];
+    }
+    partial[threadIdx.x] = s;
+    __syncthreads();
+    for (unsigned int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (threadIdx.x < step) {
+            partial[threadIdx.x] += partial[threadIdx.x + step];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(partial[0] / (float)dim + eps);
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        y[(size_t)blockIdx.x * dim + c] = xr[c] * inv * gain[c];
+    }
+}
+
+// Tanh-approximated GELU, in place. Matches tpt_llm_grad::gelu.
+extern "C" __global__ void gelu_inplace(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float c = 0.7978845608f; // sqrt(2 / pi)
+        float v = x[i];
+        x[i] = 0.5f * v * (1.0f + tanhf(c * (v + 0.044715f * v * v * v)));
+    }
+}
+
+// out = a + b, element-wise. out may alias a.
+extern "C" __global__ void add_into(const float* a, const float* b, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = a[i] + b[i];
+    }
+}
+
+// x[i, j] += bias[j] for a row-major matrix with `cols` columns and `n` = rows * cols elements.
+extern "C" __global__ void bias_add(float* x, const float* bias, int cols, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] += bias[i % cols];
+    }
+}
+
+// Multi-head causal attention. One thread per (query position i, head h): position i attends to
+// positions 0..=i within head h's `dim / heads` columns. Matches tpt_llm_grad::Tape::causal_attention
+// on each head slice. Launch with t * heads threads in total.
+extern "C" __global__ void causal_attention(const float* q, const float* k, const float* v,
+                                            float* out, int t, int dim, int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int i = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float scale = 1.0f / sqrtf((float)hd);
+
+    // Pass 1: the largest score, for a stable softmax.
+    float mx = -3.402823466e38f;
+    for (int j = 0; j <= i; j++) {
+        float dot = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dot += q[i * dim + off + c] * k[j * dim + off + c];
+        }
+        mx = fmaxf(mx, dot * scale);
+    }
+    // Pass 2: the normaliser.
+    float sum = 0.0f;
+    for (int j = 0; j <= i; j++) {
+        float dot = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dot += q[i * dim + off + c] * k[j * dim + off + c];
+        }
+        sum += expf(dot * scale - mx);
+    }
+    // Pass 3: the weighted sum of values.
+    for (int c = 0; c < hd; c++) {
+        out[i * dim + off + c] = 0.0f;
+    }
+    for (int j = 0; j <= i; j++) {
+        float dot = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dot += q[i * dim + off + c] * k[j * dim + off + c];
+        }
+        float p = expf(dot * scale - mx) / sum;
+        for (int c = 0; c < hd; c++) {
+            out[i * dim + off + c] += p * v[j * dim + off + c];
+        }
+    }
+}
+// out = gelu(in), out-of-place (the training forward keeps the pre-activation).
+extern "C" __global__ void gelu_out(const float* in, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float c = 0.7978845608f;
+        float v = in[i];
+        out[i] = 0.5f * v * (1.0f + tanhf(c * (v + 0.044715f * v * v * v)));
+    }
+}
+
+// dy = dy * gelu'(pre), in place. gelu' of the tanh approximation.
+extern "C" __global__ void gelu_bwd(const float* pre, float* dy, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float c = 0.7978845608f;
+        float v = pre[i];
+        float u = c * (v + 0.044715f * v * v * v);
+        float t = tanhf(u);
+        float dudv = c * (1.0f + 3.0f * 0.044715f * v * v);
+        float d = 0.5f * (1.0f + t) + 0.5f * v * (1.0f - t * t) * dudv;
+        dy[i] *= d;
+    }
+}
+
+// grad[c] += sum over rows of dy[r, c]. One thread per column.
+extern "C" __global__ void bias_grad(const float* dy, float* grad, int rows, int cols) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < cols) {
+        float s = 0.0f;
+        for (int r = 0; r < rows; r++) {
+            s += dy[(size_t)r * cols + c];
+        }
+        grad[c] += s;
+    }
+}
+
+// Backward of rms_norm, one block per row. dx = gain*inv*dy - x*inv^3/dim * sum(dy*gain*x). The
+// row's inv is written to inv_out[row] for rms_gain_bwd. Launch with blockDim.x a power of two and
+// blockDim.x floats of shared memory.
+extern "C" __global__ void rms_norm_bwd(const float* x, const float* gain, const float* dy,
+                                        float* dx, float* inv_out, int dim, float eps) {
+    extern __shared__ float partial[];
+    const size_t base = (size_t)blockIdx.x * dim;
+    const float* xr = x + base;
+    const float* dyr = dy + base;
+    float* dxr = dx + base;
+
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        s += xr[c] * xr[c];
+    }
+    partial[threadIdx.x] = s;
+    __syncthreads();
+    for (unsigned int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (threadIdx.x < step) {
+            partial[threadIdx.x] += partial[threadIdx.x + step];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(partial[0] / (float)dim + eps);
+    if (threadIdx.x == 0) {
+        inv_out[blockIdx.x] = inv;
+    }
+    __syncthreads();
+
+    s = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        s += dyr[c] * gain[c] * xr[c];
+    }
+    partial[threadIdx.x] = s;
+    __syncthreads();
+    for (unsigned int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (threadIdx.x < step) {
+            partial[threadIdx.x] += partial[threadIdx.x + step];
+        }
+        __syncthreads();
+    }
+    const float dot = partial[0];
+
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        dxr[c] = inv * gain[c] * dyr[c] - inv * inv * inv * xr[c] * dot / (float)dim;
+    }
+}
+
+// dgain[c] += sum over rows of dy[r, c] * x[r, c] * inv[r]. One thread per column, rows in a fixed
+// order, so the result does not depend on scheduling.
+extern "C" __global__ void rms_gain_bwd(const float* x, const float* dy, const float* inv,
+                                        float* dgain, int rows, int dim) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < dim) {
+        float s = 0.0f;
+        for (int r = 0; r < rows; r++) {
+            s += dy[(size_t)r * dim + c] * x[(size_t)r * dim + c] * inv[r];
+        }
+        dgain[c] += s;
+    }
+}
+
+// Mean cross-entropy backward, one thread per row. Writes dlogits = (softmax - onehot) * scale
+// and the row's negative log-likelihood into nll[row]. scale is batch_weight / rows.
+extern "C" __global__ void cross_entropy_bwd(const float* logits, const int* targets,
+                                             float* dlogits, float* nll, int rows, int vocab,
+                                             float scale) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) {
+        return;
+    }
+    const float* z = logits + (size_t)r * vocab;
+    float* d = dlogits + (size_t)r * vocab;
+    int tg = targets[r];
+    float mx = -3.402823466e38f;
+    for (int c = 0; c < vocab; c++) {
+        mx = fmaxf(mx, z[c]);
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < vocab; c++) {
+        sum += expf(z[c] - mx);
+    }
+    nll[r] = logf(sum) + mx - z[tg];
+    for (int c = 0; c < vocab; c++) {
+        float p = expf(z[c] - mx) / sum;
+        d[c] = (p - (c == tg ? 1.0f : 0.0f)) * scale;
+    }
+}
+
+// dtable[ids[t], c] += dx[t, c]. One thread per column, positions in a fixed order, so repeated
+// tokens are summed in the same order on every run.
+extern "C" __global__ void embed_bwd(const float* dx, const int* ids, float* dtable, int dim,
+                                     int rows) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < dim) {
+        for (int t = 0; t < rows; t++) {
+            dtable[(size_t)ids[t] * dim + c] += dx[(size_t)t * dim + c];
+        }
+    }
+}
+
+// Attention probabilities for the backward pass, stored per head as probs[h, i, j] (zero for
+// j > i). One thread per (query position i, head h). Same arithmetic as causal_attention.
+extern "C" __global__ void attn_probs(const float* q, const float* k, float* probs, int t, int dim,
+                                      int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int i = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float scale = 1.0f / sqrtf((float)hd);
+    float* P = probs + ((size_t)h * t + i) * t;
+
+    float mx = -3.402823466e38f;
+    for (int j = 0; j <= i; j++) {
+        float dot = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dot += q[i * dim + off + c] * k[j * dim + off + c];
+        }
+        mx = fmaxf(mx, dot * scale);
+    }
+    float sum = 0.0f;
+    for (int j = 0; j <= i; j++) {
+        float dot = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dot += q[i * dim + off + c] * k[j * dim + off + c];
+        }
+        sum += expf(dot * scale - mx);
+    }
+    for (int j = 0; j < t; j++) {
+        if (j <= i) {
+            float dot = 0.0f;
+            for (int c = 0; c < hd; c++) {
+                dot += q[i * dim + off + c] * k[j * dim + off + c];
+            }
+            P[j] = expf(dot * scale - mx) / sum;
+        } else {
+            P[j] = 0.0f;
+        }
+    }
+}
+
+// out[i, head h] = sum_j probs[h, i, j] * v[j, head h]. One thread per (i, h).
+extern "C" __global__ void attn_out(const float* probs, const float* v, float* out, int t, int dim,
+                                    int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int i = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float* P = probs + ((size_t)h * t + i) * t;
+    for (int c = 0; c < hd; c++) {
+        float acc = 0.0f;
+        for (int j = 0; j <= i; j++) {
+            acc += P[j] * v[j * dim + off + c];
+        }
+        out[i * dim + off + c] = acc;
+    }
+}
+
+// Gradient with respect to the scores, dS[h, i, j] = p_ij (dp_ij - sum_k p_ik dp_ik), with
+// dp_ij = dout_i . v_j. One thread per (i, h).
+extern "C" __global__ void attn_dp_ds(const float* probs, const float* dout, const float* v,
+                                      float* ds, int t, int dim, int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int i = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float* P = probs + ((size_t)h * t + i) * t;
+    float* D = ds + ((size_t)h * t + i) * t;
+
+    float s = 0.0f;
+    for (int j = 0; j <= i; j++) {
+        float dp = 0.0f;
+        for (int c = 0; c < hd; c++) {
+            dp += dout[i * dim + off + c] * v[j * dim + off + c];
+        }
+        s += P[j] * dp;
+    }
+    for (int j = 0; j < t; j++) {
+        if (j <= i) {
+            float dp = 0.0f;
+            for (int c = 0; c < hd; c++) {
+                dp += dout[i * dim + off + c] * v[j * dim + off + c];
+            }
+            D[j] = P[j] * (dp - s);
+        } else {
+            D[j] = 0.0f;
+        }
+    }
+}
+
+// dq[i, head h] = scale * sum_j dS[h, i, j] * k[j, head h]. One thread per (i, h).
+extern "C" __global__ void attn_dq(const float* ds, const float* k, float* dq, int t, int dim,
+                                   int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int i = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float scale = 1.0f / sqrtf((float)hd);
+    const float* D = ds + ((size_t)h * t + i) * t;
+    for (int c = 0; c < hd; c++) {
+        float acc = 0.0f;
+        for (int j = 0; j <= i; j++) {
+            acc += D[j] * k[j * dim + off + c];
+        }
+        dq[i * dim + off + c] = scale * acc;
+    }
+}
+
+// dk[j, h] = scale * sum_{i>=j} dS[h, i, j] * q[i, h] and dv[j, h] = sum_{i>=j} p[h, i, j] *
+// dout[i, h]. One thread per (j, h), so no two threads write the same element.
+extern "C" __global__ void attn_dkdv(const float* probs, const float* ds, const float* q,
+                                     const float* dout, float* dk, float* dv, int t, int dim,
+                                     int heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * heads) {
+        return;
+    }
+    const int j = idx / heads;
+    const int h = idx % heads;
+    const int hd = dim / heads;
+    const int off = h * hd;
+    const float scale = 1.0f / sqrtf((float)hd);
+    for (int c = 0; c < hd; c++) {
+        float ak = 0.0f;
+        float av = 0.0f;
+        for (int i = j; i < t; i++) {
+            ak += ds[((size_t)h * t + i) * t + j] * q[i * dim + off + c];
+            av += probs[((size_t)h * t + i) * t + j] * dout[i * dim + off + c];
+        }
+        dk[j * dim + off + c] = scale * ak;
+        dv[j * dim + off + c] = av;
+    }
+}
+"#;

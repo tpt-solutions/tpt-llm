@@ -17,6 +17,7 @@ cuda = ["tpt-gpu-primitives/cuda"]
 
 [dependencies]
 tpt-llm-core = { workspace = true }
+tpt-llm-grad = { workspace = true }
 tpt-gpu-primitives = { git = "https://github.com/tpt-solutions/tpt-gpu", version = "0.1.0" }
 
 [lints]

@@ -315,6 +315,7 @@ version = "0.1.0"
 dependencies = [
  "tpt-gpu-primitives",
  "tpt-llm-core",
+ "tpt-llm-grad",
 ]
 
 [[package]]

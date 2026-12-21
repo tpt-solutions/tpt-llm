@@ -12,8 +12,24 @@
 //! the device's primary context (cuBLAS fails with a separately created context), and
 //! `cublasSgemm` must receive device pointers, not host pointers. Until those land
 //! upstream, apply the patch to a fork and point a `[patch]` entry at it.
+//! `patches/tpt-gpu-no-silent-zeros.patch` (against `e55071e`) also stops tpt-gpu's elementwise
+//! kernels from returning zeros silently.
+//!
+//! # Transformer forward and backward pass
+//! [`GpuLm`] does not use tpt-gpu's kernels. It runs the forward and backward pass with its own
+//! CUDA C kernels (compiled at runtime with NVRTC) and cuBLAS for the matrix products. It needs
+//! no upstream fix. The `cuda` feature only controls the tpt-gpu [`GpuMatmul`] path.
 #![warn(missing_docs)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+/// Raw CUDA driver, NVRTC and cuBLAS calls. The only module that uses `unsafe`.
+#[allow(unsafe_code)]
+pub mod cuda;
+pub mod forward;
+mod kernels;
+
+pub use cuda::{CudaError, Device};
+pub use forward::GpuLm;
 
 use tpt_gpu_primitives::memory::{BufferFlags, GpuBuffer, Shape};
 use tpt_gpu_primitives::vendor::{VendorBackend, VendorLibrary};

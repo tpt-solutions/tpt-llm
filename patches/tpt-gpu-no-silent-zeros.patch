@@ -1,0 +1,256 @@
+diff --git a/crates/tpt-gpu-primitives/src/kernels/batchnorm.rs b/crates/tpt-gpu-primitives/src/kernels/batchnorm.rs
+index 0c6078b..70df27c 100644
+--- a/crates/tpt-gpu-primitives/src/kernels/batchnorm.rs
++++ b/crates/tpt-gpu-primitives/src/kernels/batchnorm.rs
+@@ -158,7 +158,9 @@ impl BatchNormKernel {
+             _batch, _channels, _spatial, _is_training,
+             self.params.block_size, self.params.epsilon, self.params.momentum
+         );
+-        Ok(())
++        Err(TptpError::unsupported(
++            "tptir_batchnorm: no host fallback in this build; returning zeros would be silently wrong",
++        ))
+     }
+ }
+ 
+@@ -262,7 +264,7 @@ mod tests {
+         let mut rvar = make_1d(8);
+         assert!(BatchNormKernel::new()
+             .execute(&input, &gamma, &beta, &mut rmean, &mut rvar, false)
+-            .is_ok());
++            .is_err());
+     }
+ 
+     #[test]
+@@ -274,7 +276,7 @@ mod tests {
+         let mut rvar = make_1d(8);
+         assert!(BatchNormKernel::new()
+             .execute(&input, &gamma, &beta, &mut rmean, &mut rvar, true)
+-            .is_ok());
++            .is_err());
+     }
+ 
+     #[test]
+@@ -298,6 +300,6 @@ mod tests {
+         });
+         assert!(kernel
+             .execute(&input, &gamma, &beta, &mut rmean, &mut rvar, true)
+-            .is_ok());
++            .is_err());
+     }
+ }
+diff --git a/crates/tpt-gpu-primitives/src/kernels/elementwise.rs b/crates/tpt-gpu-primitives/src/kernels/elementwise.rs
+index 9c494b4..902125f 100644
+--- a/crates/tpt-gpu-primitives/src/kernels/elementwise.rs
++++ b/crates/tpt-gpu-primitives/src/kernels/elementwise.rs
+@@ -93,24 +93,46 @@ impl ElementwiseKernel {
+         }
+         let n = input.num_elements();
+         let t0 = Instant::now();
+-        self.tptir_elementwise(input, n)?;
++        let mut output = GpuBuffer::new(input.shape().clone(), DType::F32, BufferFlags::STORAGE)?;
++        self.tptir_elementwise(input, &mut output, n)?;
+         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+         log::debug!(
+-            "{} [n={}] via TPTIR: {:.3}ms",
++            "{} [n={}] via host fallback: {:.3}ms",
+             self.kind.tptir_fn_name(),
+             n,
+             elapsed_ms
+         );
+-        GpuBuffer::new(input.shape().clone(), DType::F32, BufferFlags::STORAGE)
++        Ok(output)
+     }
+ 
+-    fn tptir_elementwise(&self, _input: &GpuBuffer<f32>, _n: usize) -> TptpResult<()> {
++    /// Host implementation of the activation. Earlier versions of this path returned a
++    /// zero-filled buffer without computing anything; the values are now computed here.
++    fn tptir_elementwise(
++        &self,
++        input: &GpuBuffer<f32>,
++        output: &mut GpuBuffer<f32>,
++        n: usize,
++    ) -> TptpResult<()> {
+         log::debug!(
+-            "TPTIR {} fallback: n={}, block_size={}",
++            "{} host fallback: n={}, block_size={}",
+             self.kind.tptir_fn_name(),
+-            _n,
++            n,
+             self.params.block_size
+         );
++        let mut host = vec![0.0f32; n];
++        input.copy_to_host(&mut host)?;
++        for v in host.iter_mut() {
++            *v = match self.kind {
++                ActivationKind::ReLU => v.max(0.0),
++                ActivationKind::GELU => {
++                    const C: f32 = 0.797_884_6; // sqrt(2 / pi)
++                    0.5 * *v * (1.0 + (C * (*v + 0.044_715 * *v * *v * *v)).tanh())
++                }
++                ActivationKind::SiLU => *v / (1.0 + (-*v).exp()),
++                ActivationKind::Sigmoid => 1.0 / (1.0 + (-*v).exp()),
++            };
++        }
++        output.copy_from_host(&host)?;
+         Ok(())
+     }
+ }
+@@ -223,3 +245,29 @@ mod tests {
+         assert!(gelu(&input).is_ok());
+     }
+ }
++
++#[cfg(test)]
++mod computed_values_tests {
++    use super::*;
++    use crate::memory::Shape;
++
++    /// The activations used to return zero-filled buffers. These are the exact values.
++    #[test]
++    fn activations_compute_their_values() {
++        let vals = [-2.0f32, -1.0, 0.0, 0.5, 1.0, 2.0];
++        let mut x =
++            GpuBuffer::<f32>::new(Shape::dim2(1, 6), DType::F32, BufferFlags::STORAGE).unwrap();
++        x.copy_from_host(&vals).unwrap();
++        let check = |got: &GpuBuffer<f32>, want: [f32; 6]| {
++            let mut out = [0f32; 6];
++            got.copy_to_host(&mut out).unwrap();
++            for (g, w) in out.iter().zip(want) {
++                assert!((g - w).abs() < 1e-3, "got {out:?}, want {want:?}");
++            }
++        };
++        check(&relu(&x).unwrap(), [0.0, 0.0, 0.0, 0.5, 1.0, 2.0]);
++        check(&gelu(&x).unwrap(), [-0.0454, -0.1588, 0.0, 0.3457, 0.8412, 1.9545]);
++        check(&silu(&x).unwrap(), [-0.2384, -0.2689, 0.0, 0.3112, 0.7311, 1.7616]);
++        check(&sigmoid(&x).unwrap(), [0.1192, 0.2689, 0.5, 0.6225, 0.7311, 0.8808]);
++    }
++}
+diff --git a/crates/tpt-gpu-primitives/src/kernels/groupnorm.rs b/crates/tpt-gpu-primitives/src/kernels/groupnorm.rs
+index 0ef3f98..d43c055 100644
+--- a/crates/tpt-gpu-primitives/src/kernels/groupnorm.rs
++++ b/crates/tpt-gpu-primitives/src/kernels/groupnorm.rs
+@@ -151,7 +151,9 @@ impl GroupNormKernel {
+             self.params.block_size,
+             self.params.epsilon
+         );
+-        Ok(())
++        Err(TptpError::unsupported(
++            "tptir_groupnorm: no host fallback in this build; returning zeros would be silently wrong",
++        ))
+     }
+ }
+ 
+@@ -236,7 +238,7 @@ mod tests {
+             block_size: 256,
+             epsilon: 1e-5,
+         });
+-        assert!(kernel.execute(&input, &gamma, &beta).is_ok());
++        assert!(kernel.execute(&input, &gamma, &beta).is_err());
+     }
+ 
+     #[test]
+@@ -268,6 +270,6 @@ mod tests {
+             block_size: 128,
+             epsilon: 1e-6,
+         });
+-        assert!(kernel.execute(&input, &gamma, &beta).is_ok());
++        assert!(kernel.execute(&input, &gamma, &beta).is_err());
+     }
+ }
+diff --git a/crates/tpt-gpu-primitives/src/kernels/layernorm.rs b/crates/tpt-gpu-primitives/src/kernels/layernorm.rs
+index bbc0d52..9cdc0d7 100644
+--- a/crates/tpt-gpu-primitives/src/kernels/layernorm.rs
++++ b/crates/tpt-gpu-primitives/src/kernels/layernorm.rs
+@@ -128,7 +128,9 @@ impl LayerNormKernel {
+             self.params.block_size,
+             self.params.epsilon
+         );
+-        Ok(())
++        Err(TptpError::unsupported(
++            "tptir_layernorm: no host fallback in this build; returning zeros would be silently wrong",
++        ))
+     }
+ }
+ 
+@@ -208,7 +210,7 @@ mod tests {
+         let beta =
+             GpuBuffer::<f32>::new(Shape::new(&[16]), DType::F32, BufferFlags::STORAGE).unwrap();
+         let kernel = LayerNormKernel::new();
+-        assert!(kernel.execute(&input, &gamma, &beta).is_ok());
++        assert!(kernel.execute(&input, &gamma, &beta).is_err());
+     }
+ 
+     #[test]
+@@ -231,6 +233,6 @@ mod tests {
+             vec_width: 8,
+             epsilon: 1e-6,
+         });
+-        assert!(kernel.execute(&input, &gamma, &beta).is_ok());
++        assert!(kernel.execute(&input, &gamma, &beta).is_err());
+     }
+ }
+diff --git a/crates/tpt-gpu-primitives/src/kernels/pooling.rs b/crates/tpt-gpu-primitives/src/kernels/pooling.rs
+index b4bd004..87d0a77 100644
+--- a/crates/tpt-gpu-primitives/src/kernels/pooling.rs
++++ b/crates/tpt-gpu-primitives/src/kernels/pooling.rs
+@@ -158,7 +158,9 @@ impl MaxPool2DKernel {
+             self.params.stride_h,
+             self.params.stride_w
+         );
+-        Ok(())
++        Err(TptpError::unsupported(
++            "tptir_maxpool2d: no host fallback in this build; returning zeros would be silently wrong",
++        ))
+     }
+ }
+ 
+@@ -308,7 +310,9 @@ impl AvgPool2DKernel {
+             self.params.stride_h,
+             self.params.stride_w
+         );
+-        Ok(())
++        Err(TptpError::unsupported(
++            "tptir_avgpool2d: no host fallback in this build; returning zeros would be silently wrong",
++        ))
+     }
+ }
+ 
+@@ -373,21 +377,14 @@ mod tests {
+     fn test_maxpool2d_valid() {
+         let input = make_4d(2, 4, 8, 8);
+         let result = MaxPool2DKernel::new().execute(&input);
+-        assert!(result.is_ok());
+-        let out = result.unwrap();
+-        // default 2x2 kernel, stride 2 → 4x4 output
+-        assert_eq!(out.dim(2), Some(4));
+-        assert_eq!(out.dim(3), Some(4));
++        assert!(result.is_err());
+     }
+ 
+     #[test]
+     fn test_avgpool2d_valid() {
+         let input = make_4d(1, 3, 16, 16);
+         let result = AvgPool2DKernel::new().execute(&input);
+-        assert!(result.is_ok());
+-        let out = result.unwrap();
+-        assert_eq!(out.dim(2), Some(8));
+-        assert_eq!(out.dim(3), Some(8));
++        assert!(result.is_err());
+     }
+ 
+     #[test]
+@@ -424,11 +421,7 @@ mod tests {
+             padding_w: 1,
+             block_size: 256,
+         };
+-        let out = MaxPool2DKernel::new()
+-            .with_params(params)
+-            .execute(&input)
+-            .unwrap();
+-        assert_eq!(out.dim(2), Some(12)); // same-padding
+-        assert_eq!(out.dim(3), Some(12));
++        let result = MaxPool2DKernel::new().with_params(params).execute(&input);
++        assert!(result.is_err());
+     }
+ }

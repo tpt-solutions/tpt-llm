@@ -121,6 +121,16 @@ fn block_tensors(c: &LmConfig) -> Vec<(usize, usize, Kind)> {
     }
 }
 
+/// Shape `(rows, cols)` of every parameter tensor, in flat-vector order: the embedding,
+/// the blocks, then the output head weight and bias. Backends that read the flat vector
+/// use this, so they cannot disagree with the CPU model about the layout.
+pub fn tensor_shapes(c: &LmConfig) -> Vec<(usize, usize)> {
+    tensors(c)
+        .into_iter()
+        .map(|(r, cols, _)| (r, cols))
+        .collect()
+}
+
 /// Parameter tensors in flat-vector order: embedding, `layers` blocks, output head.
 fn tensors(c: &LmConfig) -> Vec<(usize, usize, Kind)> {
     let mut out = vec![(c.vocab, c.dim, Kind::Weight)];
