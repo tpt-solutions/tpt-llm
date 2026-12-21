@@ -6,7 +6,7 @@
 //! [`GpuMatmul::detect`] returns `None` and callers use `tpt_llm_model::CpuBackend`.
 //!
 //! # Upstream
-//! `Cargo.lock` pins tpt-gpu to commit `2bc5d7a` on master, which carries the CUDA fixes this
+//! `Cargo.lock` pins tpt-gpu to commit `77a003b` on master, which carries the CUDA fixes this
 //! backend needs: the primary context, device pointers for cuBLAS, and the attention, conv and
 //! gemm vendor paths. No local `[patch]` is needed.
 //!

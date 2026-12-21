@@ -269,7 +269,7 @@ dependencies = [
 [[package]]
 name = "tpt-gpu-primitives"
 version = "0.1.0"
-source = "git+https://github.com/tpt-solutions/tpt-gpu#2bc5d7a1213d0b1a71b05d6d8ccf6b9d774be24a"
+source = "git+https://github.com/tpt-solutions/tpt-gpu#77a003b9a061a63c23aac67d495c60e1ba8f3d90"
 dependencies = [
  "bytemuck",
  "libc",

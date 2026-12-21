@@ -18,7 +18,7 @@ Part of the tpt-llm workspace. Status: experimental. Depends on a git dependency
 
 ## Upstream
 
-`Cargo.lock` pins tpt-gpu to commit `2bc5d7a` on master. That commit carries the three CUDA fixes that used to live in `patches/tpt-gpu-cuda-fixes.patch`: `dynlink` declared before `cuda`, the primary context, and device pointers for cuBLAS. It also carries the fixes for the attention, conv2d and conv3d vendor paths and for gemm with `beta` set (C was never uploaded). No local `[patch]` is needed. Build with `--features cuda`.
+`Cargo.lock` pins tpt-gpu to commit `77a003b` on master. That commit carries the three CUDA fixes that used to live in `patches/tpt-gpu-cuda-fixes.patch`: `dynlink` declared before `cuda`, the primary context, and device pointers for cuBLAS. It also carries the fixes for the attention, conv2d and conv3d vendor paths and for gemm with `beta` set (C was never uploaded). No local `[patch]` is needed. Build with `--features cuda`.
 
 `GpuMatmul` calls tpt-gpu's gemm with `beta = 0`. `GpuLm` has its own cuBLAS wrapper and does not call tpt-gpu at all.
 
